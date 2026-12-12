@@ -4,6 +4,19 @@
 
 把另一台 Mac 用作扩展屏，也可以用主机的键鼠操作它自己的桌面。两台电脑打开同一个 App，分别选择「主机」和「接收端」。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/Screenshots/modes-dark.png">
+    <img src="Assets/Screenshots/modes-light.png" width="48%" alt="主机选择接收端和连接模式，当前选中扩展屏＋键鼠">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/Screenshots/connected-dark.png">
+    <img src="Assets/Screenshots/connected-light.png" width="48%" alt="雷雳直连成功后，可断开连接或切到 Intel 桌面">
+  </picture>
+</p>
+
+[查看全部界面原图](Assets/Screenshots) · 截图来自 `main` 分支，设备名和配对码均为示例。
+
 ## 三种模式
 
 | 主机模式 | 连接方式 | 操作 |
@@ -29,6 +42,17 @@
 2. 在主机的「接收端」菜单中选择另一台 Mac，点选三种模式中的一行，再点底部显示设备名称的「连接」按钮。首次使用时按提示允许本地网络。使用扩展屏还需要在主机允许屏幕录制，并按提示重新打开 App。
 3. 接收端会显示 6 位数字。在主机上手动输入并点「验证数字」，回到接收端点「允许连接」。
 4. 使用扩展屏时，可在主机的「系统设置 → 显示器 → 排列」调整位置。要更换模式，先在主机点「断开连接」，再选择模式并重新连接。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/Screenshots/code-dark.png">
+    <img src="Assets/Screenshots/code-light.png" width="48%" alt="主机输入接收端显示的 6 位数字，点击验证数字">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/Screenshots/approval-dark.png">
+    <img src="Assets/Screenshots/approval-light.png" width="48%" alt="接收端核对配对请求，点击允许连接">
+  </picture>
+</p>
 
 第一次用雷雳网桥进行数字配对时，接收端的「允许连接」会记住这台主机。后续主机打开 App 并发现已记住的雷雳接收端时会直接连接。在 App 菜单中可选「忘记雷雳配对」。在主机的显示器设置中调整扩展屏位置后，使用同一组显示器时会恢复该位置。
 
