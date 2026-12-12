@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreGraphics
 import Network
+import SwiftUI
 
 @main
 enum MacExtend {
@@ -14,47 +15,57 @@ enum MacExtend {
     }
 }
 
-final class AppController: NSObject, NSApplicationDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 582, height: 383),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 701, height: 561),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
-    private let roles = NSSegmentedControl(labels: ["主机", "接收端"], trackingMode: .selectOne,
-                                            target: nil, action: nil)
-    private let links = NSSegmentedControl(labels: ["雷雳直连", "局域网"], trackingMode: .selectOne,
-                                            target: nil, action: nil)
-    private let addresses = NSPopUpButton()
-    private let nearbyPicker = NSPopUpButton()
-    private let input = NSTextField()
-    private let generated = NSTextField()
-    private let hostPanel = NSStackView()
-    private let receiverPanel = NSStackView()
-    private let status = NSTextField(wrappingLabelWithString: "")
-    private var connectButton: NSButton!
-    private var disconnectButton: NSButton!
-    private var sharedInputButton: NSButton!
+    #if arch(x86_64)
+    @Published private(set) var isReceiver = true
+    #else
+    @Published private(set) var isReceiver = false
+    #endif
+    @Published private(set) var selectedLink: LinkMode = LocalAddress.available(for: .thunderbolt).isEmpty
+        ? .localNetwork : .thunderbolt
+    @Published var selectedAddress: LocalAddress?
+    @Published private(set) var selectedReceiver: NearbyReceiver?
+    @Published private(set) var useDirectCode = false
+    @Published var input = ""
+    @Published private(set) var status = ""
+    @Published private(set) var generated = ""
+    @Published private(set) var awaitingApproval = false
+    @Published private(set) var connected = false
+    @Published private(set) var preparingSpace = false
+    @Published private(set) var preferredUse = ConnectionUse(
+        rawValue: UserDefaults.standard.integer(forKey: "MacExtendConnectionMode")) ?? .display
+
+    var selectedConnectionUse: ConnectionUse {
+        supports(preferredUse) ? preferredUse : .display
+    }
+
+    func supports(_ use: ConnectionUse) -> Bool {
+        guard use.sharesInput else { return true }
+        guard !useDirectCode, let selectedReceiver else { return false }
+        return selectedReceiver.supportsSharedInput && (use.sendsVideo || selectedReceiver.supportsInputOnly)
+    }
+
     private var hostedDisplayID: CGDirectDisplayID?
     private var sharedInputWindow: SharedInputWindow?
-    private let usePicker = NSSegmentedControl(labels: ["纯扩展屏", "键鼠共用", "扩展屏＋键鼠"],
-                                                trackingMode: .selectOne, target: nil, action: nil)
-    private var selectedConnectionUse: ConnectionUse { ConnectionUse(rawValue: usePicker.selectedSegment) ?? .display }
+    var hasControlSpace: Bool { sharedInputWindow?.usesDedicatedSpace == true }
     private var inputOnlyScreenSize: CGSize?
     private var inputOnlyHostScreen: NSScreen?
     private var sharedInputMonitor: Timer?
     private var sharedInputCrossing = SharedInputCrossing()
-    private var sharedInputRequested = false
+    @Published private(set) var sharedInputRequested = false
     private var pendingSpaceStops = 0
     private var sharedInputReceiver: SharedInputReceiver?
-    private var receiveButton: NSButton!
-    private var copyButton: NSButton!
-    private var approveButton: NSButton!
-    private var localChoices: [LocalAddress] = []
-    private var nearbyChoices: [NearbyReceiver] = []
+    @Published private(set) var localChoices: [LocalAddress] = []
+    @Published private(set) var nearbyChoices: [NearbyReceiver] = []
     private var browser: NWBrowser?
     private var offeredWiredReceivers = Set<UUID>()
-    private var enteringDigits = false
-    private var backupCode: String?
-    private var host: HostSession?
-    private var receiver: ReceiverSession?
+    @Published private(set) var enteringDigits = false
+    @Published private(set) var backupCode: String?
+    @Published private(set) var host: HostSession?
+    @Published private(set) var receiver: ReceiverSession?
     private var viewer: VideoWindow?
     private var persistentCombinedVideo = false
     private let launchSession = LaunchSession(arguments: CommandLine.arguments)
@@ -65,33 +76,32 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var pointerImage: (PointerImage, CGImage)?
     private var pointerPosition: PointerPosition?
 
-    private var selectedLink: LinkMode { links.selectedSegment == 0 ? .thunderbolt : .localNetwork }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenus()
         buildWindow()
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        if launchSession == nil, roles.selectedSegment == 1, selectedLink == .thunderbolt,
+        if launchSession == nil, isReceiver, selectedLink == .thunderbolt,
            WiredTrust.read(WiredTrust.receiverAccount) != nil {
             toggleReceiver()
         }
         if let launchSession {
             switch launchSession.role {
             case .host:
-                roles.selectedSegment = 0
+                isReceiver = false
                 changeRole()
                 do {
-                    input.stringValue = try launchSession.readCode()
+                    useDirectCode = true
+                    input = try launchSession.readCode()
                     connect()
                 } catch {
                     show(error.localizedDescription)
                     launchSession.publishState("error \(error.localizedDescription)")
                 }
             case .receiver(let link):
-                roles.selectedSegment = 1
-                links.selectedSegment = link == .thunderbolt ? 0 : 1
+                isReceiver = true
+                selectedLink = link
                 changeRole()
                 toggleReceiver()
             }
@@ -110,203 +120,108 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func buildWindow() {
         window.title = "Mac 扩展屏"
-        window.contentMinSize = NSSize(width: 560, height: 383)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.toolbar = NSToolbar(identifier: "MacExtend.Connection")
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
+        window.contentMinSize = NSSize(width: 640, height: 561)
         window.isReleasedWhenClosed = false
-        let root = NSView()
-        window.contentView = root
-
-        let title = NSTextField(labelWithString: "Mac 扩展屏")
-        title.font = .systemFont(ofSize: 28, weight: .semibold)
-        #if arch(x86_64)
-        roles.selectedSegment = 1
-        #else
-        roles.selectedSegment = 0
-        #endif
-        roles.target = self
-        roles.action = #selector(changeRole)
-        links.selectedSegment = LocalAddress.available(for: .thunderbolt).isEmpty ? 1 : 0
-        links.target = self
-        links.action = #selector(changeLink)
-        addresses.setAccessibilityLabel("接收地址")
-        nearbyPicker.setAccessibilityLabel("附近的接收端")
-        nearbyPicker.addItem(withTitle: "等待接收端")
-        nearbyPicker.isEnabled = false
-
-        input.placeholderString = "备用直连码，可留空"
-        input.setAccessibilityLabel("连接数字或备用直连码")
-        input.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        input.lineBreakMode = .byTruncatingTail
-        input.cell?.usesSingleLineMode = true
-        generated.setAccessibilityLabel("显示给主机的 6 位连接数字")
-        generated.placeholderString = "主机请求连接后显示数字"
-        generated.font = .monospacedDigitSystemFont(ofSize: 23, weight: .semibold)
-        generated.isEditable = false
-        generated.isSelectable = true
-
-        connectButton = button("连接扩展屏", #selector(connect))
-        disconnectButton = button("断开", #selector(disconnect))
-        sharedInputButton = button("操作 Intel", #selector(toggleSharedInput))
-        sharedInputButton.isHidden = true
-        let launchMode = UserDefaults.standard.integer(forKey: "MacExtendConnectionMode")
-        usePicker.selectedSegment = (ConnectionUse(rawValue: launchMode) ?? .display).rawValue
-        usePicker.setAccessibilityLabel("连接模式")
-        usePicker.target = self
-        usePicker.action = #selector(changeConnectionUse)
-        changeConnectionUse()
-        receiveButton = button("开始接收", #selector(toggleReceiver))
-        copyButton = button("复制备用直连码", #selector(copyCode))
-        approveButton = button("允许连接", #selector(approveConnection))
-        approveButton.bezelStyle = .rounded
-        approveButton.bezelColor = .systemBlue
-        approveButton.controlSize = .large
-        connectButton.keyEquivalent = "\r"
-        copyButton.isEnabled = false
-        approveButton.isHidden = true
-        disconnectButton.isEnabled = false
-
-        let hostDescription = secondary("在副屏开始接收，再从下方选择它。")
-        configure(hostPanel, views: [hostDescription, usePicker,
-                                     row([NSTextField(labelWithString: "接收端"), nearbyPicker]),
-                                     input, row([connectButton, disconnectButton, sharedInputButton])],
-                  fullWidth: [input])
-        configure(receiverPanel, views: [
-            row([NSTextField(labelWithString: "连接方式"), links, addresses]),
-            generated,
-            approveButton,
-            row([receiveButton, copyButton]),
-        ], fullWidth: [generated, approveButton])
-        let panels = NSStackView()
-        configure(panels, views: [hostPanel, receiverPanel], fullWidth: [hostPanel, receiverPanel])
-
-        status.textColor = .secondaryLabelColor
-        status.font = .systemFont(ofSize: 13)
-        status.maximumNumberOfLines = 3
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let content = NSStackView()
-        configure(content, views: [title, roles, NSBox(), panels, status],
-                  fullWidth: [panels, status])
-        if let separator = content.arrangedSubviews[2] as? NSBox {
-            separator.boxType = .separator
-            separator.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        }
-        content.spacing = 17
-        content.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: root.topAnchor, constant: 26),
-            content.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28),
-            content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
-            content.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -20),
-        ])
+        let content = NSHostingView(rootView: ConnectionPanel(app: self))
+        if #available(macOS 13.3, *) { content.safeAreaRegions = [] }
+        window.contentView = content
         changeRole()
     }
 
-    private func configure(_ stack: NSStackView, views: [NSView], fullWidth: [NSView]) {
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        views.forEach(stack.addArrangedSubview)
-        for view in fullWidth {
-            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-    }
-
-    private func row(_ views: [NSView]) -> NSStackView {
-        let stack = NSStackView(views: views)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 10
-        return stack
-    }
-
-    private func secondary(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.textColor = .secondaryLabelColor
-        return label
-    }
-
-    private func button(_ title: String, _ action: Selector) -> NSButton {
-        NSButton(title: title, target: self, action: action)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if viewer == nil { window.makeKeyAndOrderFront(nil) }
+        return true
     }
 
     private func show(_ message: String) {
-        status.stringValue = message
+        status = message
     }
 
-    @objc private func changeRole() {
-        let isHost = roles.selectedSegment == 0
-        hostPanel.isHidden = !isHost
-        receiverPanel.isHidden = isHost
-        if isHost {
-            browseNearby()
-            show("连接后，可把窗口拖到右侧扩展桌面。")
-        } else {
+    func selectRole(receiver: Bool) {
+        guard host == nil, self.receiver == nil, receiver != isReceiver else { return }
+        isReceiver = receiver
+        useDirectCode = false
+        input = ""
+        changeRole()
+    }
+
+    private func changeRole() {
+        if isReceiver {
             browser?.cancel()
             browser = nil
-            changeLink()
+            changeLink(selectedLink)
+        } else {
+            show("")
+            browseNearby()
         }
     }
 
-    @objc private func changeLink() {
-        localChoices = LocalAddress.available(for: selectedLink)
-        addresses.removeAllItems()
-        addresses.addItems(withTitles: localChoices.map { "\($0.ip)（\($0.interface)）" })
-        addresses.isHidden = localChoices.count < 2
-        if localChoices.isEmpty && selectedLink == .thunderbolt {
-            show("雷雳网桥还没有 IPv4 地址。接好两台 Mac 后点「开始接收」重试。")
-        } else {
-            show("开始接收后，在主机上选择这台 Mac。全屏时按 Esc 退出。")
+    func changeLink(_ link: LinkMode) {
+        guard receiver == nil else { return }
+        selectedLink = link
+        localChoices = LocalAddress.available(for: link)
+        if !localChoices.contains(where: { $0 == selectedAddress }) {
+            selectedAddress = localChoices.first
         }
+        show(localChoices.isEmpty && link == .thunderbolt
+             ? "请连接雷雳线，等待网桥取得 IPv4 地址。" : "")
+    }
+
+    func chooseReceiver(_ device: NearbyReceiver?, direct: Bool = false) {
+        guard host == nil else { return }
+        useDirectCode = direct
+        selectedReceiver = device
+        input = ""
+        show("")
+    }
+
+    func chooseMode(_ use: ConnectionUse) {
+        guard host == nil, supports(use) else { return }
+        preferredUse = use
+        show("")
     }
 
     private func browseNearby() {
         guard browser == nil else { return }
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: NearbyReceiver.serviceType, domain: nil), using: .tcp)
         self.browser = browser
-        browser.stateUpdateHandler = { [weak self] state in
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard let self, let browser, self.browser === browser else { return }
             if case .waiting(let error) = state,
-               case .dns(let code) = error, code == -65570, self?.host == nil {
-                self?.show("请在「系统设置 → 隐私与安全性 → 本地网络」允许 Mac 扩展屏查找接收端。")
+               case .dns(let code) = error, code == -65570, self.host == nil {
+                self.show("请在「系统设置 → 隐私与安全性 → 本地网络」允许 Mac 扩展屏查找接收端。")
             }
         }
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            self?.updateNearbyDevices(results)
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            guard let self, let browser, self.browser === browser, !self.isReceiver else { return }
+            self.updateNearbyDevices(results)
         }
         browser.start(queue: .main)
     }
 
     private func updateNearbyDevices(_ results: Set<NWBrowser.Result>) {
-        let selection = nearbyChoices.indices.contains(nearbyPicker.indexOfSelectedItem)
-            ? nearbyChoices[nearbyPicker.indexOfSelectedItem] : nil
         nearbyChoices = results.compactMap(NearbyReceiver.init(result:)).filter {
             (try? localAddress(for: $0.address, mode: $0.mode)) != nil
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        nearbyPicker.removeAllItems()
-        if nearbyChoices.isEmpty {
-            nearbyPicker.addItem(withTitle: "等待接收端")
-        } else {
-            let byName = Dictionary(grouping: nearbyChoices, by: \.name)
-            nearbyPicker.addItems(withTitles: nearbyChoices.map {
-                let link = $0.mode == .thunderbolt ? "雷雳" : "局域网"
-                let details = byName[$0.name, default: []].count > 1
-                    ? "\(link) · \($0.address):\($0.port.rawValue)" : link
-                return "\($0.name)（\(details)）"
-            })
-            if let selection, let index = nearbyChoices.firstIndex(of: selection) {
-                nearbyPicker.selectItem(at: index)
-            }
-        }
-        nearbyPicker.isEnabled = !nearbyChoices.isEmpty && host == nil
         offeredWiredReceivers.formIntersection(nearbyChoices.compactMap(\.wiredID))
-        guard roles.selectedSegment == 0, launchSession == nil, host == nil, input.stringValue.isEmpty else { return }
-        let trusted = nearbyChoices.enumerated().filter { _, candidate in
+        guard !isReceiver, host == nil, !useDirectCode else { return }
+        if !nearbyChoices.contains(where: { $0 == selectedReceiver }) {
+            selectedReceiver = nearbyChoices.first
+        }
+        guard launchSession == nil else { return }
+        let trusted = nearbyChoices.filter { candidate in
             guard let id = candidate.wiredID, !offeredWiredReceivers.contains(id) else { return false }
             return WiredTrust.read(id.uuidString) != nil
         }
-        guard trusted.count == 1, let (index, candidate) = trusted.first,
+        guard trusted.count == 1, let candidate = trusted.first,
               let id = candidate.wiredID else { return }
         offeredWiredReceivers.insert(id)
-        nearbyPicker.selectItem(at: index)
+        selectedReceiver = candidate
         connect()
     }
 
@@ -322,21 +237,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         return local
     }
 
-    @objc private func connect() {
+    func connect() {
         if enteringDigits, let host {
-            host.submitNumericCode(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            host.submitNumericCode(input.trimmingCharacters(in: .whitespacesAndNewlines))
             return
         }
         guard host == nil else { return }
         do {
-            let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             let connectionUse = selectedConnectionUse
             let session: HostSession
-            if text.isEmpty {
-                guard nearbyChoices.indices.contains(nearbyPicker.indexOfSelectedItem) else {
+            if !useDirectCode {
+                guard let target = selectedReceiver, nearbyChoices.contains(target) else {
                     throw ConnectionProblem("还没有找到接收端。请在另一台 Mac 点「开始接收」。")
                 }
-                let target = nearbyChoices[nearbyPicker.indexOfSelectedItem]
                 if connectionUse.sharesInput {
                     guard target.mode == .thunderbolt, target.supportsSharedInput else {
                         throw ConnectionProblem("键鼠共用需要雷雳连接，两台 Mac 都要使用支持键鼠的版本。")
@@ -367,29 +281,18 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             host = session
             launchSession?.publishState("connecting")
-            roles.isEnabled = false
-            usePicker.isEnabled = false
-            nearbyPicker.isEnabled = false
-            input.isEnabled = false
-            connectButton.isEnabled = false
-            disconnectButton.isEnabled = true
             session.onStatus = { [weak self] in self?.show($0) }
             session.onEnterNumericCode = { [weak self] in
                 guard let self else { return }
+                self.show("")
                 self.enteringDigits = true
-                self.input.stringValue = ""
-                self.input.placeholderString = "接收端显示的 6 位数字"
-                self.input.isEnabled = true
-                self.connectButton.title = "验证数字"
-                self.connectButton.isEnabled = true
-                self.window.makeFirstResponder(self.input)
+                self.input = ""
+                self.window.makeKeyAndOrderFront(nil)
                 self.launchSession?.publishState("enter-digits")
             }
             session.onAwaitingApproval = { [weak self] in
                 self?.enteringDigits = false
-                self?.input.stringValue = ""
-                self?.input.isEnabled = false
-                self?.connectButton.isEnabled = false
+                self?.input = ""
                 self?.launchSession?.publishState("awaiting-receiver-approval")
             }
             if let launchSession {
@@ -401,19 +304,19 @@ final class AppController: NSObject, NSApplicationDelegate {
             session.onSharedInputStatus = { [weak self] result in self?.updateSharedInput(result) }
             session.onVideo = { [weak self, weak session] size in
                 let available = session?.canShareInput == true
-                self?.sharedInputButton.isHidden = !available
+                self?.connected = true
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)
                 } else {
-                    self?.show("扩展屏已连接 · \(size.width) × \(size.height)。")
+                    self?.show("")
                 }
                 self?.launchSession?.publishState("sending \(size.width)x\(size.height)")
             }
             session.onInputOnlyReady = { [weak self] size in
                 guard let self else { return }
                 self.inputOnlyScreenSize = size
-                self.sharedInputButton.isHidden = false
-                self.show("键鼠共用已连接。把鼠标移到 M5 屏幕左边缘即可操作 Intel。")
+                self.connected = true
+                self.show("")
                 self.launchSession?.publishState("input-only-ready")
                 self.startSharedInputMonitor()
             }
@@ -425,18 +328,13 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.sharedInputRequested = false
                 self.pendingSpaceStops = 0
                 self.closeSharedInputWindow()
-                self.sharedInputButton.isHidden = true
+                self.connected = false
                 self.inputOnlyScreenSize = nil
                 self.enteringDigits = false
-                self.roles.isEnabled = true
-                self.usePicker.isEnabled = true
-                self.nearbyPicker.isEnabled = !self.nearbyChoices.isEmpty
-                self.input.isEnabled = true
-                self.input.stringValue = ""
-                self.input.placeholderString = "备用直连码，可留空"
-                self.changeConnectionUse()
-                self.connectButton.isEnabled = true
-                self.disconnectButton.isEnabled = false
+                self.input = ""
+                if !self.useDirectCode, !self.nearbyChoices.contains(where: { $0 == self.selectedReceiver }) {
+                    self.selectedReceiver = self.nearbyChoices.first
+                }
                 self.show(reason)
                 self.launchSession?.publishState("disconnected \(reason)")
             }
@@ -452,10 +350,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         return NSScreen.screens.first {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
         }
-    }
-
-    @objc private func changeConnectionUse() {
-        connectButton.title = selectedConnectionUse.sendsVideo ? "连接扩展屏" : "连接键鼠"
     }
 
     private func startSharedInputMonitor() {
@@ -495,7 +389,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func prepareCombinedDesktopSpace(for host: HostSession) {
         guard host.supportsCombinedDesktopSpaces, NSScreen.screensHaveSeparateSpaces,
               let screen = hostedScreen() else {
-            show("扩展屏已连接。点「操作 Intel」可以切换到 Intel 桌面。")
+            show("")
             return
         }
         let inputWindow = SharedInputWindow(screen: screen, dedicatedSpace: true, interactiveSlide: host.supportsDesktopSlide,
@@ -503,14 +397,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             end: { [weak self] in self?.sharedInputWindow?.selectExtensionSpace() })
         sharedInputWindow = inputWindow
         host.onPointerBoundary = { [weak inputWindow] in inputWindow?.updatePointerOwnership() }
-        sharedInputButton.isEnabled = false
+        preparingSpace = true
         host.setVideoOutputPaused(true)
         inputWindow.onSpacePrepared = { [weak self, weak host] in
             guard let self else { return }
             host?.trackDesktopSlide(true)
             host?.setVideoOutputPaused(false)
-            self.sharedInputButton.isEnabled = true
-            self.showCombinedDesktopHint()
+            self.preparingSpace = false
+            self.show("")
         }
         inputWindow.onSpaceSelection = { [weak self] in self?.setSharedInput($0) }
         let useManualSwitch = { [weak self, weak host] in
@@ -518,18 +412,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             host?.setVideoOutputPaused(false)
             self.closeSharedInputWindow()
             self.setSharedInput(false)
-            self.show("扩展屏已连接。点「操作 Intel」可以切换到 Intel 桌面。")
+            self.show("")
         }
         inputWindow.onSpaceClosed = useManualSwitch
         inputWindow.onSpaceFailed = useManualSwitch
         inputWindow.openControlSpace()
     }
 
-    private func showCombinedDesktopHint() {
-        show("把鼠标移到扩展屏，在触控板上四指横滑，可切换到 Intel 桌面。")
-    }
-
-    @objc private func toggleSharedInput() {
+    func toggleSharedInput() {
         if let inputWindow = sharedInputWindow, inputWindow.usesDedicatedSpace {
             if inputWindow.spaceSelected { inputWindow.selectExtensionSpace() }
             else { inputWindow.selectControlSpace() }
@@ -544,12 +434,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         let dedicated = sharedInputWindow?.usesDedicatedSpace == true
         if dedicated { host.setVideoOutputPaused(active) }
         if active {
-            sharedInputButton.title = inputOnlyScreenSize == nil ? "返回扩展桌面" : "返回 M5"
             show("正在切换到 Intel 桌面…")
         } else if dedicated {
             pendingSpaceStops += 1
-            sharedInputButton.title = "操作 Intel"
-            showCombinedDesktopHint()
+            show("")
         } else {
             closeSharedInputWindow()
         }
@@ -562,8 +450,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         sharedInputWindow?.close()
         sharedInputWindow = nil
         inputOnlyHostScreen = nil
-        sharedInputButton.title = "操作 Intel"
-        sharedInputButton.isEnabled = true
+        preparingSpace = false
     }
 
     private func updateSharedInput(_ result: SharedInputProtocol.Result) {
@@ -572,7 +459,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard sharedInputRequested, let host else { return }
             if let inputWindow = sharedInputWindow {
                 if inputWindow.usesDedicatedSpace {
-                    show("正在操作 Intel。在这块屏上反向四指横滑，即可返回扩展桌面。")
+                    show("")
                     inputWindow.showForInput()
                 }
                 return
@@ -586,9 +473,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 host?.sendSharedInput(event)
             }, end: { [weak self] in self?.setSharedInput(false) })
             sharedInputWindow = inputWindow
-            show(remoteSize == nil
-                 ? "正在操作 Intel。按 ⌃⌥Esc 可返回扩展桌面。"
-                 : "正在操作 Intel。把鼠标从 Intel 屏幕右边缘移回，或按 ⌃⌥Esc。")
+            show("")
             inputWindow.showForInput()
         case .stopped:
             if pendingSpaceStops > 0 {
@@ -602,7 +487,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             if sharedInputRequested, sharedInputWindow == nil { return }
             sharedInputRequested = false
             closeSharedInputWindow()
-            show(inputOnlyScreenSize == nil ? "已返回扩展桌面。" : "已返回 M5。")
+            show("")
         case .inputOnlyReady:
             break
         case .needsPermission, .unavailable:
@@ -612,9 +497,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             sharedInputWindow?.selectExtensionSpace()
             closeSharedInputWindow()
             if result == .needsPermission {
-                show("首次使用需在 Intel 上批准辅助功能。批准后再点「操作 Intel」。")
+                show("首次使用需在 Intel 上批准辅助功能。批准后再试。")
             } else {
-                show("请解锁 Intel，再点「操作 Intel」。")
+                show("请解锁 Intel 后重试。")
             }
         }
     }
@@ -647,20 +532,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         receiver?.revokeSharedInput()
     }
 
-    @objc private func disconnect() {
-        host?.stop()
+    func disconnect() {
+        host?.stop(connected ? "已断开连接。" : "已取消连接。")
     }
 
-    @objc private func toggleReceiver() {
+    func toggleReceiver() {
         if let receiver {
             receiver.stop()
             return
         }
-        let previouslySelected = addresses.selectedItem?.title
-        changeLink()
-        if let previouslySelected { addresses.selectItem(withTitle: previouslySelected) }
-        let index = max(0, addresses.indexOfSelectedItem)
-        guard localChoices.indices.contains(index) else {
+        changeLink(selectedLink)
+        guard let address = selectedAddress else {
             show(selectedLink == .thunderbolt
                 ? "等待雷雳网桥取得 IPv4 地址。可在「系统设置 → 网络 → 雷雳网桥」查看。"
                 : "还没有可用的局域网 IPv4 地址。")
@@ -684,17 +566,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         let format = StreamFormat(size: VideoSize.matching(size, highDPI: highDPI),
                                   highDPI: highDPI, codec: .preferredForReceiving)
-        let session = ReceiverSession(address: localChoices[index], mode: selectedLink,
+        let session = ReceiverSession(address: address, mode: selectedLink,
                                       format: format)
         receiver = session
-        roles.isEnabled = false
-        links.isEnabled = false
-        addresses.isEnabled = false
-        receiveButton.title = "停止接收"
         show("正在生成连接码…")
         session.onCode = { [weak self] code in
             self?.backupCode = code.text
-            self?.copyButton.isEnabled = true
             self?.show("在主机上选择这台 Mac。接到画面后会自动全屏，按 Esc 退出。")
             if let launchSession = self?.launchSession {
                 do {
@@ -706,17 +583,22 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
         }
         session.onNumericCode = { [weak self] code in
-            self?.generated.stringValue = code
+            self?.generated = code
             self?.show("把上面的 6 位数字输入主机。")
         }
         session.onNumericApproval = { [weak self] in
-            self?.approveButton.isHidden = false
-                self?.show("主机已验证数字。点上方「允许连接」，即可进入扩展屏。")
+            self?.awaitingApproval = true
+            self?.show("主机已验证数字，是否允许连接？")
+            self?.window.makeKeyAndOrderFront(nil)
         }
         session.onSample = { [weak self] sample, acknowledge in
             self?.showVideo(sample, acknowledge: acknowledge)
         }
-        if let launchSession { session.onPointerMode = launchSession.publishPointerMode }
+        session.onPointerMode = { [weak self] separate in
+            self?.connected = true
+            self?.show("")
+            self?.launchSession?.publishPointerMode(separate)
+        }
         session.onPointer = { [weak self] update in self?.showPointer(update) }
         session.onCombinedVideo = { [weak self] in self?.persistentCombinedVideo = true }
         session.onDesktopSlide = { [weak self] fraction in
@@ -747,8 +629,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         session.onIdle = { [weak self] reason in
             self?.persistentCombinedVideo = false
             self?.dismissVideo()
-            self?.generated.stringValue = ""
-            self?.approveButton.isHidden = true
+            self?.generated = ""
+            self?.awaitingApproval = false
+            self?.connected = false
             self?.show(reason)
             self?.launchSession?.publishState("waiting \(reason)")
         }
@@ -757,14 +640,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.receiver = nil
             self.persistentCombinedVideo = false
             self.dismissVideo()
-            self.roles.isEnabled = true
-            self.links.isEnabled = true
-            self.addresses.isEnabled = true
-            self.generated.stringValue = ""
+            self.generated = ""
             self.backupCode = nil
-            self.approveButton.isHidden = true
-            self.copyButton.isEnabled = false
-            self.receiveButton.title = "开始接收"
+            self.awaitingApproval = false
+            self.connected = false
             self.show(reason)
             self.launchSession?.publishState("stopped \(reason)")
         }
@@ -775,16 +654,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func copyCode() {
+    func copyCode() {
         guard let backupCode else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(backupCode, forType: .string)
         show("已复制备用直连码。可粘贴到主机的备用直连码输入栏。")
     }
 
-    @objc private func approveConnection() {
-        approveButton.isHidden = true
-        generated.stringValue = ""
+    func declineConnection() {
+        receiver?.declineNumericPairing()
+    }
+
+    func approveConnection() {
+        awaitingApproval = false
+        generated = ""
         receiver?.approveNumericPairing()
     }
 

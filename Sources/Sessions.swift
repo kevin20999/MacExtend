@@ -228,7 +228,6 @@ final class HostSession {
             numericStage = .enterCode(result.code, format)
             deadline = Date().addingTimeInterval(60)
             onEnterNumericCode?()
-            onStatus?("输入接收端显示的 6 位数字。")
         case .enterCode:
             throw ConnectionProblem("接收端在数字校验完成前发来了数据。")
         case .approval(let format):
@@ -469,6 +468,11 @@ final class ReceiverSession {
             self.accept(connection)
         }
         listener.start(queue: .main)
+    }
+
+    func declineNumericPairing() {
+        guard case .approval = numericStage else { return }
+        releasePeer("已拒绝本次连接，正在等待主机。")
     }
 
     func approveNumericPairing() {
