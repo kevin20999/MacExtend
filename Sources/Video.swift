@@ -108,10 +108,11 @@ struct StreamFormat {
 }
 
 final class VideoEncoder {
+    static let frameTag: UInt8 = 2
     private var session: VTCompressionSession?
     private let codec: VideoCodec
 
-    init(format: StreamFormat) throws {
+    init(format: StreamFormat, wired: Bool = false) throws {
         let size = format.size
         self.codec = format.codec
         let specification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
@@ -123,7 +124,9 @@ final class VideoEncoder {
         guard status == noErr, let session else {
             throw ConnectionProblem("无法启动视频编码器（\(status)）。")
         }
-        let bitsPerPixel = codec == .hevc ? 6 : 7
+        // Give moving text more headroom on the bridge. Leave LAN bandwidth unchanged.
+        let bitsPerPixel = (codec == .hevc ? 6 : 7) + (wired ? 2 : 0)
+        let keyFrameSeconds: Int32 = wired ? 2 : 1
         let bitrate = max(12_000_000, size.width * size.height * bitsPerPixel)
         let settings: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
@@ -131,8 +134,8 @@ final class VideoEncoder {
             kVTCompressionPropertyKey_ProfileLevel as String: codec.profile,
             kVTCompressionPropertyKey_ExpectedFrameRate as String: VideoSize.fps,
             kVTCompressionPropertyKey_AverageBitRate as String: bitrate,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: VideoSize.fps,
-            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration as String: 1,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: VideoSize.fps * keyFrameSeconds,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration as String: keyFrameSeconds,
         ]
         let settingsStatus = VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary)
         // Some hardware encoders don't implement the optional delay limit.
@@ -150,27 +153,27 @@ final class VideoEncoder {
     func encode(_ image: CVImageBuffer, at timestamp: CMTime,
                 completion: @escaping (Result<Data?, Error>) -> Void) {
         guard let session else {
-            completion(.failure(ConnectionProblem("编码器已经关闭。")))
+            DispatchQueue.main.async { completion(.failure(ConnectionProblem("编码器已经关闭。"))) }
             return
         }
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: image, presentationTimeStamp: timestamp,
             duration: CMTime(value: 1, timescale: VideoSize.fps), frameProperties: nil,
             infoFlagsOut: nil) { [codec] status, flags, sample in
-                DispatchQueue.main.async {
-                    if status != noErr {
-                        completion(.failure(ConnectionProblem("视频编码中断（\(status)）。")))
-                    } else if flags.contains(.frameDropped) {
-                        completion(.success(nil))
-                    } else if let sample {
-                        completion(Result { try Self.packet(for: sample, codec: codec) })
-                    } else {
-                        completion(.failure(ConnectionProblem("编码器未返回画面。")))
-                    }
+                let result: Result<Data?, Error>
+                if status != noErr {
+                    result = .failure(ConnectionProblem("视频编码中断（\(status)）。"))
+                } else if flags.contains(.frameDropped) {
+                    result = .success(nil)
+                } else if let sample {
+                    result = Result { try Self.packet(for: sample, codec: codec) }
+                } else {
+                    result = .failure(ConnectionProblem("编码器未返回画面。"))
                 }
+                DispatchQueue.main.async { completion(result) }
             }
         if status != noErr {
-            completion(.failure(ConnectionProblem("无法提交画面（\(status)）。")))
+            DispatchQueue.main.async { completion(.failure(ConnectionProblem("无法提交画面（\(status)）。"))) }
         }
     }
 
@@ -182,7 +185,9 @@ final class VideoEncoder {
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
             as? [[String: Any]]
         let isKeyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool ?? false)
-        var packet = Data([0])
+        // Include the protocol tag here so the main queue can seal the
+        // completed frame without copying the entire payload to prepend it.
+        var packet = Data([frameTag, 0])
         if isKeyframe {
             var count = 0
             var headerLength: Int32 = 0
@@ -191,7 +196,7 @@ final class VideoEncoder {
             guard status == noErr, (2...8).contains(count), headerLength == 4 else {
                 throw ConnectionProblem("无法读取视频编码参数。")
             }
-            packet[0] = UInt8(count)
+            packet[1] = UInt8(count)
             for index in 0..<count {
                 var pointer: UnsafePointer<UInt8>?
                 var length = 0
@@ -208,12 +213,13 @@ final class VideoEncoder {
         guard (1...3_900_000).contains(length) else {
             throw ConnectionProblem("视频帧大小无效。")
         }
-        var payload = Data(count: length)
-        let status = payload.withUnsafeMutableBytes { bytes in
-            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+        let offset = packet.count
+        packet.count += length
+        let status = packet.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length,
+                                       destination: bytes.baseAddress!.advanced(by: offset))
         }
         guard status == noErr else { throw ConnectionProblem("无法读取编码后的画面。") }
-        packet.append(payload)
         return packet
     }
 }

@@ -129,8 +129,14 @@ final class PointerPublisher {
             let cursor = NSCursor.currentSystem
             isVisible = cursor != nil
             if let cursor, let image = newImage(for: cursor) {
-                publish(.image(image))
-                return
+                // The transport preserves order. Send a changed location in
+                // the same turn instead of waiting another cursor timer tick.
+                if position != lastPosition {
+                    send(.image(image)) {}
+                } else {
+                    publish(.image(image))
+                    return
+                }
             }
         }
         if !isVisible {

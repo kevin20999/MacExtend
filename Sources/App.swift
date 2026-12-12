@@ -355,7 +355,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     private func startSharedInputMonitor() {
         guard sharedInputMonitor == nil, host?.canShareInput == true,
               inputOnlyScreenSize != nil else { return }
-        let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in self?.checkSharedInputCrossing() }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.checkSharedInputCrossing() }
         sharedInputMonitor = timer
         RunLoop.main.add(timer, forMode: .common)
         checkSharedInputCrossing()

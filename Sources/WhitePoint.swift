@@ -41,14 +41,20 @@ final class WhitePointRenderer {
     private let context: CIContext
     private let colorSpace: CGColorSpace
     private let pool: CVPixelBufferPool
-    private let queue = DispatchQueue(label: "local.macextend.white-point", qos: .userInteractive)
 
     init?(size: VideoSize) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
               let output = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        // Keep capture, color correction and the hardware encoder in NV12 on
+        // Apple silicon. Intel hosts retain the original BGRA render path.
+        #if arch(arm64)
+        let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        #else
+        let pixelFormat = kCVPixelFormatType_32BGRA
+        #endif
         let attributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
             kCVPixelBufferWidthKey as String: size.width,
             kCVPixelBufferHeightKey as String: size.height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -62,15 +68,8 @@ final class WhitePointRenderer {
         context = CIContext(mtlDevice: device, options: [.workingColorSpace: linear, .cacheIntermediates: false])
     }
 
-    func prepare(_ buffer: CVPixelBuffer, gains: WhitePointGains,
-                 completion: @escaping (CVPixelBuffer) -> Void) {
-        queue.async { [self] in
-            let prepared = gains == .neutral ? buffer : render(buffer, gains: gains)
-            DispatchQueue.main.async { completion(prepared) }
-        }
-    }
-
-    private func render(_ buffer: CVPixelBuffer, gains: WhitePointGains) -> CVPixelBuffer {
+    func render(_ buffer: CVPixelBuffer, gains: WhitePointGains) -> CVPixelBuffer {
+        guard gains != .neutral else { return buffer }
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
               let destination else { return buffer }
@@ -79,12 +78,16 @@ final class WhitePointRenderer {
             "inputGVector": CIVector(x: 0, y: gains.green, z: 0, w: 0),
             "inputBVector": CIVector(x: 0, y: 0, z: gains.blue, w: 0),
         ])
-        context.render(image, to: destination, bounds: image.extent, colorSpace: colorSpace)
+        #if arch(arm64)
+        CVBufferSetAttachment(destination, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        #endif
         CVBufferSetAttachment(destination, kCVImageBufferCGColorSpaceKey, colorSpace, .shouldPropagate)
         CVBufferSetAttachment(destination, kCVImageBufferColorPrimariesKey,
                               kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(destination, kCVImageBufferTransferFunctionKey,
                               kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        context.render(image, to: destination, bounds: image.extent, colorSpace: colorSpace)
         return destination
     }
 }

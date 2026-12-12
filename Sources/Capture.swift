@@ -25,6 +25,7 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     private let maxOutstandingFrames: Int
     private let showsCursor: Bool
     private let encoder: VideoEncoder
+    private let encodeQueue = DispatchQueue(label: "local.macextend.encode", qos: .userInteractive)
     private var virtualDisplay: NSObject?
     private var stream: SCStream?
     private var displayID: CGDirectDisplayID = 0
@@ -42,7 +43,12 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     private var whitePointGains: WhitePointGains = .neutral
     private var needsColorRefresh = false
     private var latestImage: CVPixelBuffer?
+    private var pendingTimestamp: CMTime?
     private var lastTimestamp = CMTime.invalid
+    private var lastEncodedTime = CMTime.invalid
+    private let refinesStillFrames: Bool
+    private var refinementTimer: Timer?
+    private var refinementsRemaining = 0
     private var submittedFrame = 0
     private var nextFrameToSend = 0
     private var readyFrames: [Int: Result<Data?, Error>] = [:]
@@ -57,11 +63,12 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     var onFrame: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool) throws {
+    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool, wired: Bool) throws {
         self.format = format
         self.maxOutstandingFrames = maxOutstandingFrames
         self.showsCursor = showsCursor
-        self.encoder = try VideoEncoder(format: format)
+        self.refinesStillFrames = wired && format.codec == .hevc && maxOutstandingFrames > 1
+        self.encoder = try VideoEncoder(format: format, wired: wired)
     }
 
     func start() throws {
@@ -75,10 +82,12 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
 
     func allowNextFrame() {
         outstandingFrames = max(0, outstandingFrames - 1)
+        submitPendingFrame()
     }
 
     func setVideoOutputPaused(_ paused: Bool) {
         videoOutputPaused = paused
+        if paused { discardPendingFrames() }
     }
 
     func stop() {
@@ -92,6 +101,7 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         whitePointTimer?.invalidate()
         whitePointTimer = nil
         latestImage = nil
+        discardPendingFrames()
         if let stream {
             try? stream.removeStreamOutput(self, type: .screen)
             stream.stopCapture { _ in }
@@ -264,14 +274,14 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
             let fraction = DesktopSlideSurface.fraction(in: image, previous: slideFraction)
             if fraction != slideFraction {
                 slideFraction = fraction
+                if fraction != 0 { discardPendingFrames() }
                 onDesktopSlide(fraction)
             }
             guard fraction == 0 else { return }
         }
         guard !videoOutputPaused else { return }
         captureCounts.captured += 1
-        latestImage = image
-        submit(image, at: sampleBuffer.presentationTimeStamp)
+        offer(image, at: sampleBuffer.presentationTimeStamp)
     }
 
     private func startFollowingWhitePoint() {
@@ -304,41 +314,93 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         }
         // A static ScreenCaptureKit source might not submit a new frame when
         // the ambient light changes, so resend the last unadjusted image.
-        if needsColorRefresh, let latestImage {
-            let now = CMClockGetTime(CMClockGetHostTimeClock())
-            submit(latestImage, at: now)
+        if needsColorRefresh, pendingTimestamp == nil, latestImage != nil,
+           !videoOutputPaused, slideFraction == 0 {
+            pendingTimestamp = CMClockGetTime(CMClockGetHostTimeClock())
+            submitPendingFrame()
         }
     }
 
-    private func submit(_ image: CVPixelBuffer, at timestamp: CMTime) {
-        guard !videoOutputPaused, slideFraction == 0, !lastTimestamp.isValid || timestamp > lastTimestamp else { return }
-        guard outstandingFrames < maxOutstandingFrames else {
-            captureCounts.waitingForReceiver += 1
+    private func discardPendingFrames() {
+        pendingTimestamp = nil
+        refinementTimer?.invalidate()
+        refinementTimer = nil
+        lastTimestamp = .invalid
+    }
+
+    // Two inexpensive inter frames after motion let HEVC refine small text.
+    // Never queue them behind real work or keep sending on a static desktop.
+    private func scheduleRefinement() {
+        let deadline = Date().addingTimeInterval(0.09)
+        if let refinementTimer {
+            refinementTimer.fireDate = deadline
             return
         }
-        guard encodingFrames < 2 else {
-            captureCounts.waitingForEncoder += 1
-            return
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.refinementTimer = nil
+            guard !self.stopped, !self.videoOutputPaused, self.slideFraction == 0,
+                  self.pendingTimestamp == nil, self.outstandingFrames == 0,
+                  self.refinementsRemaining > 0 else { return }
+            self.refinementsRemaining -= 1
+            self.pendingTimestamp = self.lastEncodedTime + CMTime(value: 1, timescale: VideoSize.fps)
+            self.submitPendingFrame()
+            if self.refinementsRemaining > 0 { self.scheduleRefinement() }
+        }
+        refinementTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // Coalesce only before compression. Once encoded, every frame may be
+    // referenced by a later one and must reach the receiver in order.
+    func offer(_ image: CVPixelBuffer, at timestamp: CMTime) {
+        guard !stopped, !videoOutputPaused, slideFraction == 0,
+              !lastTimestamp.isValid || timestamp > lastTimestamp else { return }
+        if refinesStillFrames {
+            if lastTimestamp.isValid, (timestamp - lastTimestamp).seconds < 0.08 {
+                refinementsRemaining = 2
+                scheduleRefinement()
+            } else {
+                refinementTimer?.invalidate()
+                refinementTimer = nil
+            }
         }
         lastTimestamp = timestamp
+        latestImage = image
+        pendingTimestamp = timestamp
+        if outstandingFrames >= maxOutstandingFrames {
+            captureCounts.waitingForReceiver += 1
+        } else if encodingFrames >= 2 {
+            captureCounts.waitingForEncoder += 1
+        }
+        submitPendingFrame()
+    }
+
+    // A still desktop may never produce another sample. Drain the newest
+    // pending image as soon as either an encoder slot or an ACK arrives.
+    private func submitPendingFrame() {
+        guard !stopped, !videoOutputPaused, slideFraction == 0,
+              outstandingFrames < maxOutstandingFrames, encodingFrames < 2,
+              let image = latestImage, let requestedTime = pendingTimestamp else { return }
+        // Color and detail refreshes must never suppress a real capture.
+        let timestamp = lastEncodedTime.isValid && requestedTime <= lastEncodedTime
+            ? lastEncodedTime + CMTime(value: 1, timescale: 60_000) : requestedTime
+        lastEncodedTime = timestamp
+        pendingTimestamp = nil
         needsColorRefresh = false
         let frame = submittedFrame
         submittedFrame += 1
         encodingFrames += 1
         outstandingFrames += 1
-        let encode: (CVPixelBuffer) -> Void = { [weak self] prepared in
-            guard let self, !self.stopped else { return }
-            self.encoder.encode(prepared, at: timestamp) { [weak self] result in
+        encodeQueue.async { [weak self, encoder, whitePointRenderer, whitePointGains] in
+            let prepared = whitePointRenderer?.render(image, gains: whitePointGains) ?? image
+            encoder.encode(prepared, at: timestamp) { [weak self] result in
                 guard let self, !self.stopped else { return }
                 self.encodingFrames -= 1
                 self.readyFrames[frame] = result
                 self.sendEncodedFrames()
+                self.submitPendingFrame()
             }
-        }
-        if let whitePointRenderer {
-            whitePointRenderer.prepare(image, gains: whitePointGains, completion: encode)
-        } else {
-            encode(image)
         }
     }
 

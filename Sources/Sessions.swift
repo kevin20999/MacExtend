@@ -6,7 +6,6 @@ import Network
 private let startMessage = Data([1])
 private let startMessageWithPointer = Data([1, 1])
 private let rememberWiredPairing: UInt8 = 2
-private let frameTag: UInt8 = 2
 private let acknowledgment = Data([3])
 private let pointerTag: UInt8 = 4
 private let desktopSlideTag: UInt8 = 8
@@ -22,6 +21,7 @@ final class HostSession {
     let connectionUse: ConnectionUse
     private let code: PairingCode?
     private let wiredTarget: UUID?
+    private let link: LinkMode
     private let peerSupportsSharedInput: Bool
     private let peerSupportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
@@ -67,6 +67,7 @@ final class HostSession {
 
     init(code: PairingCode, local: LocalAddress) {
         self.code = code
+        self.link = code.mode
         self.connectionUse = .display
         self.wiredTarget = nil
         self.wiredSecret = nil
@@ -81,6 +82,7 @@ final class HostSession {
 
     init(nearby: NearbyReceiver, local: LocalAddress, connectionUse: ConnectionUse = .display) {
         self.code = nil
+        self.link = nearby.mode
         self.connectionUse = connectionUse
         self.version = 3
         self.wiredTarget = nearby.wiredID
@@ -309,8 +311,10 @@ final class HostSession {
         guard #available(macOS 12.3, *) else {
             throw ConnectionProblem("主机需要 macOS 12.3 或更新版本。")
         }
-        let source = try HostedDisplay(format: format, maxOutstandingFrames: version == 1 ? 1 : 4,
-                                       showsCursor: !useSeparatePointer)
+        let wired = link == .thunderbolt
+        let limit = version == 1 ? 1 : (wired ? 3 : 4)
+        let source = try HostedDisplay(format: format, maxOutstandingFrames: limit,
+                                       showsCursor: !useSeparatePointer, wired: wired)
         self.source = source
         source.onDisplay = { [weak self] displayID in
             guard let self else { return }
@@ -331,7 +335,7 @@ final class HostSession {
 
     private func sendFrame(_ data: Data) {
         do {
-            guard let packet = try cipher?.seal(Data([frameTag]) + data) else { return }
+            guard let packet = try cipher?.seal(data) else { return }
             if pendingFrames == 0 { deadline = Date().addingTimeInterval(6) }
             pendingFrames += 1
             wire.send(packet)
@@ -590,8 +594,8 @@ final class ReceiverSession {
                 onPointer?(update)
                 return
             }
-            guard !inputOnlySession, plaintext.first == frameTag else { throw ConnectionProblem("视频消息无效。") }
-            if let sample = try builder.sample(for: Data(plaintext.dropFirst())), let onSample {
+            guard !inputOnlySession, plaintext.first == VideoEncoder.frameTag else { throw ConnectionProblem("视频消息无效。") }
+            if let sample = try builder.sample(for: plaintext.dropFirst()), let onSample {
                 receivedFirstFrame = true
                 onSample(sample) { [weak self, weak peer] in
                     guard let self, let peer, self.peer === peer else { return }
