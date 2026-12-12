@@ -1,0 +1,293 @@
+import AVFoundation
+import CoreMedia
+import Foundation
+import VideoToolbox
+
+struct VideoSize: Equatable {
+    let width: Int
+    let height: Int
+    static let fps: Int32 = 60
+
+    init?(width: Int, height: Int) {
+        guard (320...2880).contains(width), (320...2880).contains(height),
+              width.isMultiple(of: 2), height.isMultiple(of: 2) else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    static func matching(_ screen: CGSize, highDPI: Bool = false) -> VideoSize {
+        guard screen.width > 0, screen.height > 0 else {
+            return VideoSize(width: 1920, height: 1080)!
+        }
+        let limit: CGFloat = highDPI ? 2880 : 1920
+        let edge = max(screen.width, screen.height)
+        let scale = highDPI ? min(1, limit / edge) : limit / edge
+        let alignment: CGFloat = highDPI ? 4 : 2
+        let width = max(320, Int((screen.width * scale / alignment).rounded() * alignment))
+        let height = max(320, Int((screen.height * scale / alignment).rounded() * alignment))
+        return VideoSize(width: width, height: height)!
+    }
+}
+
+enum VideoCodec: UInt8 {
+    case h264 = 0
+    case hevc = 1
+
+    var type: CMVideoCodecType { self == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264 }
+    var profile: CFString { self == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel }
+    static var preferredForReceiving: VideoCodec {
+        VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? .hevc : .h264
+    }
+
+    func parameterSet(_ format: CMFormatDescription, at index: Int,
+                      pointer: UnsafeMutablePointer<UnsafePointer<UInt8>?>?,
+                      size: UnsafeMutablePointer<Int>?, count: UnsafeMutablePointer<Int>?,
+                      headerLength: UnsafeMutablePointer<Int32>?) -> OSStatus {
+        switch self {
+        case .h264:
+            return CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: pointer,
+                parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: headerLength)
+        case .hevc:
+            return CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: pointer,
+                parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: headerLength)
+        }
+    }
+
+    func makeDescription(pointers: [UnsafePointer<UInt8>], sizes: [Int],
+                         result: inout CMFormatDescription?) -> OSStatus {
+        switch self {
+        case .h264:
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                allocator: kCFAllocatorDefault, parameterSetCount: sizes.count,
+                parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
+                formatDescriptionOut: &result)
+        case .hevc:
+            return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                allocator: kCFAllocatorDefault, parameterSetCount: sizes.count,
+                parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
+                extensions: nil, formatDescriptionOut: &result)
+        }
+    }
+}
+
+struct StreamFormat {
+    let size: VideoSize
+    let highDPI: Bool
+    let codec: VideoCodec
+
+    var message: Data {
+        Data([2, UInt8(size.width >> 8), UInt8(size.width & 255),
+              UInt8(size.height >> 8), UInt8(size.height & 255), codec.rawValue, highDPI ? 1 : 0])
+    }
+
+    init(size: VideoSize, highDPI: Bool = false, codec: VideoCodec = .h264) {
+        self.size = size
+        self.highDPI = highDPI
+        self.codec = codec
+    }
+
+    init?(message: Data, version: Int) {
+        let bytes = Array(message)
+        guard bytes.count == (version == 1 ? 5 : 7), Int(bytes[0]) == version,
+              let size = VideoSize(width: Int(bytes[1]) * 256 + Int(bytes[2]),
+                                   height: Int(bytes[3]) * 256 + Int(bytes[4])) else { return nil }
+        if version == 1 {
+            guard size.width <= 1920, size.height <= 1920 else { return nil }
+            self.init(size: size)
+        } else {
+            guard let codec = VideoCodec(rawValue: bytes[5]), bytes[6] <= 1 else { return nil }
+            let highDPI = bytes[6] == 1
+            guard !highDPI || (size.width.isMultiple(of: 4) && size.height.isMultiple(of: 4)) else {
+                return nil
+            }
+            self.init(size: size, highDPI: highDPI, codec: codec)
+        }
+    }
+}
+
+final class VideoEncoder {
+    private var session: VTCompressionSession?
+    private let codec: VideoCodec
+
+    init(format: StreamFormat) throws {
+        let size = format.size
+        self.codec = format.codec
+        let specification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault, width: Int32(size.width), height: Int32(size.height),
+            codecType: codec.type, encoderSpecification: specification as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+        guard status == noErr, let session else {
+            throw ConnectionProblem("无法启动视频编码器（\(status)）。")
+        }
+        let bitsPerPixel = codec == .hevc ? 6 : 7
+        let bitrate = max(12_000_000, size.width * size.height * bitsPerPixel)
+        let settings: [String: Any] = [
+            kVTCompressionPropertyKey_RealTime as String: true,
+            kVTCompressionPropertyKey_AllowFrameReordering as String: false,
+            kVTCompressionPropertyKey_ProfileLevel as String: codec.profile,
+            kVTCompressionPropertyKey_ExpectedFrameRate as String: VideoSize.fps,
+            kVTCompressionPropertyKey_AverageBitRate as String: bitrate,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: VideoSize.fps,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration as String: 1,
+        ]
+        let settingsStatus = VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary)
+        // Some hardware encoders don't implement the optional delay limit.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
+        let prepared = VTCompressionSessionPrepareToEncodeFrames(session)
+        guard settingsStatus == noErr, prepared == noErr else {
+            throw ConnectionProblem("无法配置视频编码器（\(settingsStatus), \(prepared)）。")
+        }
+    }
+
+    deinit {
+        if let session { VTCompressionSessionInvalidate(session) }
+    }
+
+    func encode(_ image: CVImageBuffer, at timestamp: CMTime,
+                completion: @escaping (Result<Data?, Error>) -> Void) {
+        guard let session else {
+            completion(.failure(ConnectionProblem("编码器已经关闭。")))
+            return
+        }
+        let status = VTCompressionSessionEncodeFrame(
+            session, imageBuffer: image, presentationTimeStamp: timestamp,
+            duration: CMTime(value: 1, timescale: VideoSize.fps), frameProperties: nil,
+            infoFlagsOut: nil) { [codec] status, flags, sample in
+                DispatchQueue.main.async {
+                    if status != noErr {
+                        completion(.failure(ConnectionProblem("视频编码中断（\(status)）。")))
+                    } else if flags.contains(.frameDropped) {
+                        completion(.success(nil))
+                    } else if let sample {
+                        completion(Result { try Self.packet(for: sample, codec: codec) })
+                    } else {
+                        completion(.failure(ConnectionProblem("编码器未返回画面。")))
+                    }
+                }
+            }
+        if status != noErr {
+            completion(.failure(ConnectionProblem("无法提交画面（\(status)）。")))
+        }
+    }
+
+    private static func packet(for sample: CMSampleBuffer, codec: VideoCodec) throws -> Data {
+        guard let format = CMSampleBufferGetFormatDescription(sample),
+              let block = CMSampleBufferGetDataBuffer(sample) else {
+            throw ConnectionProblem("编码帧缺少视频数据。")
+        }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            as? [[String: Any]]
+        let isKeyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool ?? false)
+        var packet = Data([0])
+        if isKeyframe {
+            var count = 0
+            var headerLength: Int32 = 0
+            let status = codec.parameterSet(format, at: 0, pointer: nil, size: nil,
+                                            count: &count, headerLength: &headerLength)
+            guard status == noErr, (2...8).contains(count), headerLength == 4 else {
+                throw ConnectionProblem("无法读取视频编码参数。")
+            }
+            packet[0] = UInt8(count)
+            for index in 0..<count {
+                var pointer: UnsafePointer<UInt8>?
+                var length = 0
+                let result = codec.parameterSet(format, at: index, pointer: &pointer, size: &length,
+                                                count: nil, headerLength: nil)
+                guard result == noErr, let pointer, (1...65_535).contains(length) else {
+                    throw ConnectionProblem("视频编码参数无效。")
+                }
+                packet.append(contentsOf: [UInt8(length >> 8), UInt8(length & 255)])
+                packet.append(pointer, count: length)
+            }
+        }
+        let length = CMBlockBufferGetDataLength(block)
+        guard (1...3_900_000).contains(length) else {
+            throw ConnectionProblem("视频帧大小无效。")
+        }
+        var payload = Data(count: length)
+        let status = payload.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+        }
+        guard status == noErr else { throw ConnectionProblem("无法读取编码后的画面。") }
+        packet.append(payload)
+        return packet
+    }
+}
+
+final class VideoSampleBuilder {
+    private let codec: VideoCodec
+    private var format: CMFormatDescription?
+    private var frame: Int64 = 0
+
+    init(codec: VideoCodec) {
+        self.codec = codec
+    }
+
+    func sample(for data: Data) throws -> CMSampleBuffer? {
+        guard let count = data.first, count <= 8 else {
+            throw ConnectionProblem("视频帧头无效。")
+        }
+        var cursor = data.startIndex + 1
+        if count > 0 {
+            var parameters = [NSData]()
+            for _ in 0..<count {
+                guard data.endIndex - cursor >= 2 else { throw ConnectionProblem("视频参数缺失。") }
+                let length = Int(data[cursor]) * 256 + Int(data[cursor + 1])
+                cursor += 2
+                guard length > 0, data.endIndex - cursor >= length else {
+                    throw ConnectionProblem("视频参数长度无效。")
+                }
+                parameters.append(data.subdata(in: cursor..<(cursor + length)) as NSData)
+                cursor += length
+            }
+            let pointers = parameters.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+            let sizes = parameters.map(\.length)
+            var updatedFormat: CMFormatDescription?
+            let status = withExtendedLifetime(parameters) {
+                codec.makeDescription(pointers: pointers, sizes: sizes, result: &updatedFormat)
+            }
+            guard status == noErr, let updatedFormat else {
+                throw ConnectionProblem("接收端无法识别视频格式（\(status)）。")
+            }
+            format = updatedFormat
+        }
+        guard let format else { return nil }
+
+        var size = data.endIndex - cursor
+        guard size > 0 else { throw ConnectionProblem("视频帧为空。") }
+        var block: CMBlockBuffer?
+        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
+            blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: size,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+        guard blockStatus == noErr, let block else { throw ConnectionProblem("无法分配视频缓冲区。") }
+        let offset = cursor - data.startIndex
+        let copied = data.withUnsafeBytes { bytes in
+            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!.advanced(by: offset),
+                                          blockBuffer: block, offsetIntoDestination: 0, dataLength: size)
+        }
+        guard copied == noErr else { throw ConnectionProblem("无法读取视频帧。") }
+        var timing = CMSampleTimingInfo(duration: .invalid,
+            presentationTimeStamp: CMTime(value: frame, timescale: VideoSize.fps),
+            decodeTimeStamp: .invalid)
+        frame += 1
+        var output: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+            sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &output)
+        guard status == noErr, let output else { throw ConnectionProblem("无法解码视频帧（\(status)）。") }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(output, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let first = CFArrayGetValueAtIndex(attachments, 0) {
+            CFDictionarySetValue(unsafeBitCast(first, to: CFMutableDictionary.self),
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return output
+    }
+}
