@@ -97,12 +97,12 @@ struct SharedPointerMotion {
 
     mutating func reset() { last = nil }
 
-    mutating func sample(location: CGPoint, frame: CGRect, dragging: Bool,
+    mutating func sample(location: CGPoint, frame: CGRect, dragging: @autoclosure () -> Bool,
                          flags: @autoclosure () -> UInt64) -> SharedInputEvent? {
-        guard !dragging, frame.contains(location) else { return nil }
+        guard frame.contains(location) else { return nil }
         let point = CGPoint(x: (location.x - frame.minX) / frame.width,
                             y: (frame.maxY - location.y) / frame.height)
-        guard point != last else { return nil }
+        guard point != last, !dragging() else { return nil }
         last = point
         return SharedInputEvent(kind: .move, x: point.x, y: point.y, flags: flags())
     }

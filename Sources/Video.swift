@@ -266,18 +266,7 @@ final class VideoSampleBuilder {
 
         var size = data.endIndex - cursor
         guard size > 0 else { throw ConnectionProblem("视频帧为空。") }
-        var block: CMBlockBuffer?
-        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
-            blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: size,
-            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
-        guard blockStatus == noErr, let block else { throw ConnectionProblem("无法分配视频缓冲区。") }
-        let offset = cursor - data.startIndex
-        let copied = data.withUnsafeBytes { bytes in
-            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!.advanced(by: offset),
-                                          blockBuffer: block, offsetIntoDestination: 0, dataLength: size)
-        }
-        guard copied == noErr else { throw ConnectionProblem("无法读取视频帧。") }
+        let block = try Self.makeBlock(data, offset: cursor - data.startIndex)
         var timing = CMSampleTimingInfo(duration: .invalid,
             presentationTimeStamp: CMTime(value: frame, timescale: VideoSize.fps),
             decodeTimeStamp: .invalid)
@@ -296,5 +285,32 @@ final class VideoSampleBuilder {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         return output
+    }
+
+    static func makeBlock(_ data: Data, offset: Int) throws -> CMBlockBuffer {
+        let size = data.count - offset
+        // Small frames are cheaper to copy. For large frames the decoder only
+        // reads the payload. Retain immutable storage until Core Media releases
+        // the block, including when the packet is a nonzero-index Data slice.
+        if size >= 64 * 1024 {
+            let storage = data as NSData
+            let bytes = UnsafeMutableRawBufferPointer(
+                start: UnsafeMutableRawPointer(mutating: storage.bytes.advanced(by: offset)), count: size)
+            return try CMBlockBuffer(buffer: bytes, deallocator: { [storage] _, _ in
+                withExtendedLifetime(storage) {}
+            })
+        }
+        var block: CMBlockBuffer?
+        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
+            blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: size,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+        guard blockStatus == noErr, let block else { throw ConnectionProblem("无法分配视频缓冲区。") }
+        let copied = data.withUnsafeBytes { bytes in
+            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!.advanced(by: offset),
+                                          blockBuffer: block, offsetIntoDestination: 0, dataLength: size)
+        }
+        guard copied == noErr else { throw ConnectionProblem("无法读取视频帧。") }
+        return block
     }
 }

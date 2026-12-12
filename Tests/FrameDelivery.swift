@@ -7,6 +7,21 @@ import VideoToolbox
 @main
 enum FrameDelivery {
     static func main() throws {
+        for size in [65535, 65536, 262144] {
+            let block = try autoreleasepool {
+                var packet = Data([2, 1, 0, 1, 42])
+                packet.append(Data(repeating: 0x73, count: size))
+                packet[packet.endIndex - 1] = 0x56
+                let block = try VideoSampleBuilder.makeBlock(packet.dropFirst(), offset: 4)
+                packet.resetBytes(in: 0..<packet.count)
+                return block
+            }
+            precondition(CMBlockBufferGetDataLength(block) == size)
+            var result = [UInt8](repeating: 0, count: size)
+            let status = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: &result)
+            precondition(status == noErr && result.last == 0x56 && result.dropLast().allSatisfy { $0 == 0x73 })
+        }
+        print("PASS sliced frame storage and lifetime across copy threshold")
         let codecs: [VideoCodec] = VideoCodec.preferredForReceiving == .hevc ? [.hevc, .h264] : [.h264]
         for codec in codecs {
             try checkRapidSwitch(codec)

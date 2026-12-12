@@ -51,7 +51,13 @@ enum InputLayoutTests {
         }
         let first = read(middle)!
         precondition(first.kind == .move && first.x == 0.5 && first.y == 0.5 && first.flags == 0x20000)
-        precondition(read(middle) == nil)
+        var buttonReads = 0
+        func checkButtons() -> Bool { buttonReads += 1; return false }
+        for _ in 0..<120 {
+            let duplicate = motion.sample(location: middle, frame: frame, dragging: checkButtons(), flags: 0)
+            precondition(duplicate == nil)
+        }
+        precondition(buttonReads == 0)
         let next = CGPoint(x: middle.x + 45, y: frame.maxY - 90)
         precondition(read(next, dragging: true) == nil)
         precondition(read(next)?.y == 0.1 && read(next) == nil)
