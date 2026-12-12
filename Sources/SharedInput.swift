@@ -2,9 +2,11 @@ import AppKit
 import CoreGraphics
 
 enum ConnectionUse: Int {
-    case display, keyboardMouse, combined
+    // Keep the combined value stable across upgrades. The retired value 1
+    // falls back to display-only without enabling remote input.
+    case display = 0
+    case combined = 2
 
-    var sendsVideo: Bool { self != .keyboardMouse }
     var sharesInput: Bool { self != .display }
 }
 
@@ -12,11 +14,11 @@ enum SharedInputProtocol {
     static let request: UInt8 = 5
     static let event: UInt8 = 6
     static let response: UInt8 = 7
-    static let prepareInputOnly: UInt8 = 2
     static let prepareCombined: UInt8 = 3
+    static let controlWithResumeFrame: UInt8 = 5
 
     enum Result: UInt8 {
-        case stopped, active, needsPermission, unavailable, inputOnlyReady
+        case stopped, active, needsPermission, unavailable
     }
 }
 
@@ -41,36 +43,68 @@ struct SharedInputEvent: Codable {
                                            .maskAlternate, .maskCommand, .maskSecondaryFn,
                                            .maskNumericPad]
 
+    // A zero after the event tag distinguishes motion from the JSON object.
+    // Coordinates use the same 16-bit precision as the independent cursor.
+    var compactMove: Data? {
+        guard kind == .move, (0...1).contains(x), (0...1).contains(y) else { return nil }
+        var data = Data([SharedInputProtocol.event, 0])
+        for value in [x, y] {
+            let word = UInt16((value * Double(UInt16.max)).rounded())
+            data.append(UInt8(word >> 8))
+            data.append(UInt8(truncatingIfNeeded: word))
+        }
+        withUnsafeBytes(of: flags.bigEndian) { data.append(contentsOf: $0) }
+        return data
+    }
+
+    static func decodeMove(_ data: Data) -> SharedInputEvent? {
+        guard data.count == 14, data.first == SharedInputProtocol.event else { return nil }
+        let i = data.startIndex
+        guard data[i + 1] == 0 else { return nil }
+        func coordinate(_ offset: Int) -> Double {
+            let word = UInt16(data[i + offset]) << 8 | UInt16(data[i + offset + 1])
+            return Double(word) / Double(UInt16.max)
+        }
+        let flags = data.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        return SharedInputEvent(kind: .move, x: coordinate(2), y: coordinate(4), flags: flags)
+    }
+
     var modifiers: CGEventFlags { CGEventFlags(rawValue: flags).intersection(Self.allowedFlags) }
 }
 
-struct SharedInputCrossing {
-    private var wasInside = false
+// Only adjacent absolute positions with identical modifiers supersede each
+// other. Drain before every other packet and before waiting for more data.
+struct SharedMoveBatch {
+    private var pending: SharedInputEvent?
 
-    mutating func update(inside: Bool, dragging: Bool) -> Bool? {
-        guard inside != wasInside else { return nil }
-        wasInside = inside
-        return inside && !dragging
+    mutating func store(_ move: SharedInputEvent) -> SharedInputEvent? {
+        precondition(move.kind == .move)
+        let prior = pending
+        pending = move
+        return prior?.flags == move.flags ? nil : prior
+    }
+
+    mutating func take() -> SharedInputEvent? {
+        defer { pending = nil }
+        return pending
     }
 }
 
-struct RelativeSharedPointer {
-    let remoteSize: CGSize
-    private var position: CGPoint
+// Both the display timer and AppKit can observe the same hardware move.
+// Use the current position in either case, never replay an older queued event.
+struct SharedPointerMotion {
+    private var last: CGPoint?
 
-    init(remoteSize: CGSize, entryY: CGFloat) {
-        self.remoteSize = remoteSize
-        self.position = CGPoint(x: remoteSize.width - 4, y: entryY * remoteSize.height)
-    }
+    mutating func reset() { last = nil }
 
-    var normalized: CGPoint {
-        CGPoint(x: min(1, position.x / remoteSize.width), y: position.y / remoteSize.height)
-    }
-
-    mutating func move(dx: CGFloat, dy: CGFloat, dragging: Bool) -> Bool {
-        position.x = max(0, min(remoteSize.width + 12, position.x + dx))
-        position.y = max(0, min(remoteSize.height, position.y + dy))
-        return !dragging && position.x >= remoteSize.width + 12
+    mutating func sample(location: CGPoint, frame: CGRect, dragging: Bool,
+                         flags: @autoclosure () -> UInt64) -> SharedInputEvent? {
+        guard !dragging, frame.contains(location) else { return nil }
+        let point = CGPoint(x: (location.x - frame.minX) / frame.width,
+                            y: (frame.maxY - location.y) / frame.height)
+        guard point != last else { return nil }
+        last = point
+        return SharedInputEvent(kind: .move, x: point.x, y: point.y, flags: flags())
     }
 }
 
@@ -81,15 +115,13 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     private let end: () -> Void
     private var previousHostApp: NSRunningApplication?
     private weak var previousHostWindow: NSWindow?
-    private var relativePointer: RelativeSharedPointer?
-    private let localDisplay: CGDirectDisplayID?
-    private var cursorCaptured = false
     private var closed = false
     let usesDedicatedSpace: Bool
     private let interactiveSlide: Bool
     private var focusObserver: NSObjectProtocol?
     private var inputReady = false
     private var ownsPointer = false
+    private var motion = SharedPointerMotion()
     private var forwardingScroll = false
     private var forwardingButtons = Set<Int>()
     private var spaceObserver: NSObjectProtocol?
@@ -104,19 +136,13 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     var onSpaceFailed: (() -> Void)?
     override var canBecomeKey: Bool { true }
 
-    init(screen: NSScreen, remoteSize: CGSize? = nil, dedicatedSpace: Bool = false, interactiveSlide: Bool = false,
+    init(screen: NSScreen, dedicatedSpace: Bool = false, interactiveSlide: Bool = false,
          send: @escaping (SharedInputEvent) -> Void, end: @escaping () -> Void) {
         self.send = send
         self.end = end
         usesDedicatedSpace = dedicatedSpace
         self.interactiveSlide = interactiveSlide
-        localDisplay = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-        var inputFrame = screen.frame
-        if let remoteSize {
-            let y = max(0, min(1, (screen.frame.maxY - NSEvent.mouseLocation.y) / screen.frame.height))
-            self.relativePointer = RelativeSharedPointer(remoteSize: remoteSize, entryY: y)
-            inputFrame = CGRect(x: screen.frame.midX - 245, y: screen.frame.midY - 40, width: 490, height: 80)
-        }
+        let inputFrame = screen.frame
         super.init(contentRect: inputFrame,
                    styleMask: dedicatedSpace ? [.titled, .resizable, .fullSizeContentView] : [.borderless],
                    backing: .buffered, defer: false)
@@ -132,19 +158,11 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
             title = "Intel 桌面"
             titlebarAppearsTransparent = true
             delegate = self
-        } else if remoteSize == nil {
+        } else {
             isOpaque = false
             // Keep the underlying desktop usable by ScreenCaptureKit while
             // this window receives events for the remote side.
             alphaValue = 0.06
-        } else {
-            let hint = NSTextField(labelWithString: "正在操作 Intel · 从右边缘移回 M5，或按 ⌃⌥Esc")
-            hint.textColor = .white
-            hint.font = .systemFont(ofSize: 22, weight: .medium)
-            hint.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(hint)
-            NSLayoutConstraint.activate([hint.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-                                         hint.centerYAnchor.constraint(equalTo: content.centerYAnchor)])
         }
         content.addTrackingArea(NSTrackingArea(rect: .zero,
             options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .enabledDuringMouseDrag],
@@ -165,11 +183,6 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         }
         guard acceptsSharedInput else { return }
         orderFrontRegardless()
-        if relativePointer != nil {
-            takeKeyboardForReceiver()
-            captureRelativeCursor(remainingAttempts: 8)
-            return
-        }
         let pointer = NSEvent.mouseLocation
         if frame.contains(pointer) {
             takeKeyboardForReceiver()
@@ -284,66 +297,50 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         anchor?.close()
     }
 
-    private func captureRelativeCursor(remainingAttempts: Int) {
-        guard !closed, !cursorCaptured, let point = relativePointer?.normalized else { return }
-        if (!isKeyWindow || !NSApp.isActive), remainingAttempts > 0 {
-            if NSApp.isActive { makeKey() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-                self?.captureRelativeCursor(remainingAttempts: remainingAttempts - 1)
-            }
-            return
-        }
-        guard let localDisplay, isKeyWindow, NSApp.isActive, let screen,
-              CGAssociateMouseAndMouseCursorPosition(0) == .success else {
-            end()
-            return
-        }
-        cursorCaptured = true
-        CGDisplayMoveCursorToPoint(localDisplay, CGPoint(x: frame.midX - screen.frame.minX,
-                                                        y: screen.frame.maxY - frame.midY))
-        NSCursor.hide()
-        send(SharedInputEvent(kind: .move, x: point.x, y: point.y))
-    }
-
-    private func releaseRelativeCursor() {
-        guard cursorCaptured else { return }
-        cursorCaptured = false
-        CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
-        if let localDisplay, let y = relativePointer?.normalized.y {
-            let bounds = CGDisplayBounds(localDisplay)
-            CGDisplayMoveCursorToPoint(localDisplay, CGPoint(x: 12, y: bounds.height * y))
-        }
-    }
-
     override func mouseEntered(with event: NSEvent) {
         if usesDedicatedSpace {
             updateSpaceSelection()
             updatePointerOwnership()
-        } else if relativePointer == nil {
+        } else {
             takeKeyboardForReceiver()
         }
     }
 
-    // A Space may stay selected while the pointer is using another display.
-    // Recheck on pointer updates as AppKit can omit exit events during a drag.
-    func updatePointerOwnership() {
+    // Check the boundary even if AppKit omitted mouseExited during a drag.
+    // While the Intel desktop owns the pointer, the existing 120 Hz check can
+    // also get a position to the receiver before a coalesced mouseMoved arrives.
+    func updatePointerOwnership(sampleMovement: Bool = false) {
         guard usesDedicatedSpace else { return }
-        let location = NSEvent.mouseLocation
-        let inside = !closed && inputReady && spaceSelected && isOnActiveSpace && frame.contains(location)
-        guard inside != ownsPointer else { return }
-        ownsPointer = inside
-        if inside {
-            takeKeyboardForReceiver()
-            if interactiveSlide { send(SharedInputEvent(kind: .resume)) }
-            send(SharedInputEvent(kind: .move, x: (location.x - frame.minX) / frame.width,
-                                  y: (frame.maxY - location.y) / frame.height))
-        } else {
-            forwardingScroll = false
-            forwardingButtons.removeAll()
-            send(SharedInputEvent(kind: interactiveSlide ? .suspend : .release))
-            if spaceSelected { returnKeyboardToHost() }
+        // A fullscreen transition can deliver the Space notification before
+        // AppKit updates window membership. Reconcile only a completed return,
+        // never a partially visible or reversed swipe.
+        let activeSpace = !closed && spaceSelected && isOnActiveSpace
+        if sampleMovement, !closed, spaceSelected, !activeSpace,
+           initialDesktopAnchor?.isOnActiveSpace == true {
+            updateSpaceSelection()
+            return
         }
+        let location = NSEvent.mouseLocation
+        let inside = activeSpace && inputReady && frame.contains(location)
+        let changed = inside != ownsPointer
+        if changed {
+            ownsPointer = inside
+            motion.reset()
+            if inside {
+                takeKeyboardForReceiver()
+                if interactiveSlide { send(SharedInputEvent(kind: .resume)) }
+            } else {
+                forwardingScroll = false
+                forwardingButtons.removeAll()
+                send(SharedInputEvent(kind: interactiveSlide ? .suspend : .release))
+                if spaceSelected { returnKeyboardToHost() }
+            }
+        }
+        guard inside, changed || (sampleMovement && isKeyWindow),
+              let event = motion.sample(location: location, frame: frame,
+                dragging: !forwardingButtons.isEmpty || NSEvent.pressedMouseButtons != 0,
+                flags: UInt64(NSEvent.modifierFlags.rawValue)) else { return }
+        send(event)
     }
 
     private func takeKeyboardForReceiver() {
@@ -370,16 +367,12 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     override func mouseExited(with event: NSEvent) {
         if usesDedicatedSpace {
             updatePointerOwnership()
-        } else if relativePointer == nil {
+        } else {
             returnKeyboardToHost()
         }
     }
 
     override func resignKey() {
-        if cursorCaptured {
-            releaseRelativeCursor()
-            DispatchQueue.main.async { [weak self] in self?.end() }
-        }
         if !usesDedicatedSpace || ownsPointer { send(SharedInputEvent(kind: .release)) }
         if !usesDedicatedSpace {
             previousHostApp = nil
@@ -396,7 +389,6 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         spaceObserver = nil
         clearSpacePreparation()
-        releaseRelativeCursor()
         returnKeyboardToHost()
         guard !enteringSpace else { return }
         delegate = nil
@@ -422,7 +414,11 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if usesDedicatedSpace { updatePointerOwnership() }
+        if usesDedicatedSpace {
+            let move = event.type == .mouseMoved && event.window === self
+            updatePointerOwnership(sampleMovement: move)
+            if move && ownsPointer { return }
+        }
         guard acceptsSharedInput else { super.sendEvent(event); return }
         let flags = event.modifierFlags
         if event.type == .keyDown, event.keyCode == 53,
@@ -445,21 +441,9 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
             return
         }
         guard let eventWindow = event.window, eventWindow === self else { return }
-        let point: CGPoint
-        if var relative = relativePointer {
-            guard cursorCaptured else { return }
-            if kind == .move || kind == .drag {
-                let shouldReturn = relative.move(dx: event.deltaX, dy: event.deltaY,
-                                                 dragging: NSEvent.pressedMouseButtons != 0)
-                relativePointer = relative
-                if shouldReturn { end(); return }
-            }
-            point = relative.normalized
-        } else {
-            let location = event.locationInWindow
-            point = CGPoint(x: min(1, max(0, location.x / frame.width)),
+        let location = event.locationInWindow
+        let point = CGPoint(x: min(1, max(0, location.x / frame.width)),
                             y: min(1, max(0, 1 - location.y / frame.height)))
-        }
         if kind == .keyDown || kind == .keyUp || kind == .modifiers {
             guard frame.contains(NSEvent.mouseLocation) else { return }
         }
@@ -467,7 +451,9 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         guard (0...2).contains(button) else { return }
         if usesDedicatedSpace {
             switch kind {
-            case .down: forwardingButtons.insert(button)
+            case .down:
+                motion.reset()
+                forwardingButtons.insert(button)
             case .drag: guard forwardingButtons.contains(button) else { return }
             case .up: guard forwardingButtons.remove(button) != nil else { return }
             case .scroll:
@@ -498,18 +484,56 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 }
 
+// CGEvent-created presses and releases otherwise all have event number 0.
+// Preserve the host's click count and pair each release with its own press.
+struct SharedMouseClicks {
+    private var next: UInt16 = 0
+    private var active: [UInt16: (number: UInt16, count: Int32)] = [:]
+
+    mutating func reset() { active.removeAll() }
+
+    mutating func apply(_ input: SharedInputEvent, to event: CGEvent?) {
+        if input.kind == .down {
+            next = next == UInt16.max ? 1 : next + 1
+            active[input.code] = (next, min(3, max(1, input.count)))
+        }
+        guard input.kind != .move, let press = active[input.code] else { return }
+        event?.setIntegerValueField(.mouseEventNumber, value: Int64(press.number))
+        event?.setIntegerValueField(.mouseEventClickState, value: Int64(press.count))
+        if input.kind == .up { active[input.code] = nil }
+    }
+}
+
 final class SharedInputReceiver {
     private let source = CGEventSource(stateID: .privateState)
     private let display: CGDirectDisplayID
     private var keys = Set<CGKeyCode>()
     private var buttons = Set<UInt16>()
+    private var clicks = SharedMouseClicks()
     private var lastPoint = CGPoint.zero
     private var suspended = false
+    private var activity: NSObjectProtocol?
+
+    // All receiver windows can be hidden while forwarding to a foreground
+    // player. Request interactive scheduling only while control is active.
+    private func setInteractive(_ active: Bool) {
+        if active, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Remote keyboard and pointer control")
+        } else if !active, let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+    }
+
+    deinit { setInteractive(false) }
+
     private var scrolling = false
     private var momentum = false
 
     static var canUseDesktop: Bool {
-        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+        guard let session = CGSessionCopyCurrentDictionary() as NSDictionary?,
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
               session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
         return true
@@ -523,6 +547,7 @@ final class SharedInputReceiver {
     func apply(_ input: SharedInputEvent) {
         if input.kind == .suspend {
             suspended = true
+            setInteractive(false)
             releaseAll()
             if Self.canUseDesktop { NSCursor.setHiddenUntilMouseMoves(true) }
             return
@@ -534,10 +559,12 @@ final class SharedInputReceiver {
         }
         guard !suspended else { return }
         guard Self.canUseDesktop else {
+            setInteractive(false)
             releaseAll()
             return
         }
         guard (0...1).contains(input.x), (0...1).contains(input.y) else { return }
+        setInteractive(input.kind != .release)
         let bounds = CGDisplayBounds(display)
         let point = CGPoint(x: bounds.minX + input.x * max(0, bounds.width - 1),
                             y: bounds.minY + input.y * max(0, bounds.height - 1))
@@ -557,7 +584,7 @@ final class SharedInputReceiver {
             if input.kind == .up { buttons.remove(input.code) }
             lastPoint = point
             event = mouse(types[index], at: point, button: input.code)
-            event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(0, min(input.count, 3))))
+            clicks.apply(input, to: event)
         case .keyDown, .keyUp, .modifiers:
             guard input.code <= 127 else { return }
             if input.kind == .keyDown { keys.insert(input.code) }
@@ -589,6 +616,7 @@ final class SharedInputReceiver {
     }
 
     func finish() {
+        setInteractive(false)
         if suspended { NSCursor.setHiddenUntilMouseMoves(false) }
         releaseAll()
     }
@@ -597,6 +625,7 @@ final class SharedInputReceiver {
         defer {
             keys.removeAll()
             buttons.removeAll()
+            clicks.reset()
             scrolling = false
             momentum = false
         }
@@ -617,7 +646,9 @@ final class SharedInputReceiver {
         }
         let types: [CGEventType] = [.leftMouseUp, .rightMouseUp, .otherMouseUp]
         for button in buttons {
-            mouse(types[Int(button)], at: lastPoint, button: button)?.post(tap: .cghidEventTap)
+            let up = mouse(types[Int(button)], at: lastPoint, button: button)
+            clicks.apply(SharedInputEvent(kind: .up, code: button), to: up)
+            up?.post(tap: .cghidEventTap)
         }
     }
 

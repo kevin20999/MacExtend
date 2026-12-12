@@ -86,6 +86,21 @@ final class PointerPublisher {
     private let send: (PointerUpdate, @escaping () -> Void) -> Void
     private var timer: Timer?
     private var busy = false
+    var checkBoundary: (() -> Void)?
+    private var boundaryOnly = false
+
+    func setBoundaryOnly(_ enabled: Bool) {
+        guard boundaryOnly != enabled else { return }
+        boundaryOnly = enabled
+        if enabled {
+            if lastPosition != nil { send(.hide) {} }
+            lastPosition = nil
+        } else {
+            nextShapeCheck = 0
+            lastShapePixels = nil
+            refresh()
+        }
+    }
     private var lastPosition: PointerPosition?
     private var lastShapePixels: Data?
     private var lastShapeSize: CGSize = .zero
@@ -115,6 +130,12 @@ final class PointerPublisher {
     }
 
     private func refresh() {
+        // The native desktop has its own cursor. Keep watching for exits
+        // without sampling its shape or rendering the hidden video cursor.
+        if boundaryOnly {
+            checkBoundary?()
+            return
+        }
         guard !busy, let location = CGEvent(source: nil)?.location,
               let position = PointerPosition(point: location, bounds: CGDisplayBounds(displayID)) else {
             if !busy, lastPosition != nil {

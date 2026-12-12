@@ -23,19 +23,18 @@ final class HostSession {
     private let wiredTarget: UUID?
     private let link: LinkMode
     private let peerSupportsSharedInput: Bool
+    private let peerSupportsCompactMove: Bool
+    private let peerSupportsResumeFrame: Bool
     private let peerSupportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
     private var trustedConnection = false
     private var sharedInputActive = false
     private let sharedInputEncoder = JSONEncoder()
-    private var waitingForInputOnly = false
-    private var inputOnlyReady = false
     var canShareInput: Bool {
         connectionUse.sharesInput && trustedConnection && peerSupportsSharedInput
-            && (deliveredFirstFrame || inputOnlyReady)
+            && deliveredFirstFrame
     }
     var supportsCombinedDesktopSpaces: Bool { connectionUse == .combined && peerSupportsPersistentVideo }
-    var onInputOnlyReady: ((CGSize) -> Void)?
     var onPointerBoundary: (() -> Void)?
     var onSharedInputStatus: ((SharedInputProtocol.Result) -> Void)?
     private let wiredSecret: Data?
@@ -56,7 +55,6 @@ final class HostSession {
     private var deliveredFirstFrame = false
     private var size: VideoSize?
     private var useSeparatePointer = false
-    private var inputOnlyScreenSize = CGSize.zero
     var onDisplay: ((CGDirectDisplayID, VideoSize) -> Void)?
     var onVideo: ((VideoSize) -> Void)?
     var onStatus: ((String) -> Void)?
@@ -72,6 +70,8 @@ final class HostSession {
         self.wiredTarget = nil
         self.wiredSecret = nil
         self.peerSupportsSharedInput = false
+        self.peerSupportsCompactMove = false
+        self.peerSupportsResumeFrame = false
         self.peerSupportsPersistentVideo = false
         self.supportsDesktopSlide = false
         self.version = code.version
@@ -87,6 +87,8 @@ final class HostSession {
         self.version = 3
         self.wiredTarget = nearby.wiredID
         self.peerSupportsSharedInput = nearby.supportsSharedInput
+        self.peerSupportsCompactMove = nearby.supportsCompactMove
+        self.peerSupportsResumeFrame = nearby.supportsResumeFrame
         self.peerSupportsPersistentVideo = nearby.supportsPersistentVideo
         self.supportsDesktopSlide = connectionUse == .combined && nearby.supportsDesktopSlide
         self.wiredSecret = nearby.wiredID.flatMap { WiredTrust.read($0.uuidString) }
@@ -173,20 +175,9 @@ final class HostSession {
                 try authenticate(data)
             } else {
                 let plaintext = try cipher?.open(data)
-                if (canShareInput || waitingForInputOnly),
-                   let plaintext, plaintext.count == 2, plaintext.first == SharedInputProtocol.response,
+                if canShareInput, let plaintext, plaintext.count == 2,
+                   plaintext.first == SharedInputProtocol.response,
                    let result = SharedInputProtocol.Result(rawValue: plaintext[1]) {
-                    if waitingForInputOnly {
-                        guard result == .inputOnlyReady else {
-                            throw ConnectionProblem("接收端无法开启独立键鼠共用。")
-                        }
-                        waitingForInputOnly = false
-                        inputOnlyReady = true
-                        deadline = nil
-                        onInputOnlyReady?(inputOnlyScreenSize)
-                        return
-                    }
-                    guard result != .inputOnlyReady else { return }
                     sharedInputActive = result == .active
                     onSharedInputStatus?(result)
                     return
@@ -273,7 +264,7 @@ final class HostSession {
     }
 
     private func sendStart() throws {
-        useSeparatePointer = connectionUse.sendsVideo && version >= 3 && PointerPublisher.supported
+        useSeparatePointer = version >= 3 && PointerPublisher.supported
         var start = useSeparatePointer ? startMessageWithPointer : startMessage
         if proposedTrustKey != nil {
             start = Data([1, useSeparatePointer ? 1 : 0, rememberWiredPairing])
@@ -285,26 +276,9 @@ final class HostSession {
     }
 
     private func startMode(_ format: StreamFormat) throws {
-        if connectionUse.sendsVideo {
-            if connectionUse == .combined, trustedConnection, peerSupportsPersistentVideo {
-                sendSharedInputPacket(Data([SharedInputProtocol.request, SharedInputProtocol.prepareCombined]))
-            }
-            try startDisplay(format)
-            return
+        if connectionUse == .combined, trustedConnection, peerSupportsPersistentVideo {
+            sendSharedInputPacket(Data([SharedInputProtocol.request, SharedInputProtocol.prepareCombined]))
         }
-        guard trustedConnection, peerSupportsSharedInput else {
-            throw ConnectionProblem("请先完成雷雳设备配对。")
-        }
-        let scale: CGFloat = format.highDPI ? 2 : 1
-        inputOnlyScreenSize = CGSize(width: CGFloat(format.size.width) / scale,
-                                     height: CGFloat(format.size.height) / scale)
-        waitingForInputOnly = true
-        deadline = Date().addingTimeInterval(9)
-        onStatus?("正在准备键鼠共用…")
-        sendSharedInputPacket(Data([SharedInputProtocol.request, SharedInputProtocol.prepareInputOnly]))
-    }
-
-    private func startDisplay(_ format: StreamFormat) throws {
         let size = format.size
         self.size = size
         deadline = Date().addingTimeInterval(16)
@@ -323,6 +297,7 @@ final class HostSession {
                 let pointer = PointerPublisher(displayID: displayID) { [weak self] update, processed in
                     self?.sendPointer(update, processed: processed)
                 }
+                pointer.checkBoundary = { [weak self] in self?.onPointerBoundary?() }
                 self.pointer = pointer
                 pointer.start()
             }
@@ -346,6 +321,7 @@ final class HostSession {
 
     func setVideoOutputPaused(_ paused: Bool) {
         source?.setVideoOutputPaused(paused)
+        pointer?.setBoundaryOnly(paused)
     }
 
     func trackDesktopSlide(_ enabled: Bool) {
@@ -364,15 +340,20 @@ final class HostSession {
                                     UInt8(distance >> 8), UInt8(truncatingIfNeeded: distance)]))
     }
 
-    func requestSharedInput(_ active: Bool) {
+    func requestSharedInput(_ active: Bool, videoPaused: Bool = false) {
         guard canShareInput else { return }
         if !active { sharedInputActive = false }
-        sendSharedInputPacket(Data([SharedInputProtocol.request, active ? 1 : 0]))
+        let start: UInt8 = videoPaused && peerSupportsResumeFrame ? SharedInputProtocol.controlWithResumeFrame : 1
+        sendSharedInputPacket(Data([SharedInputProtocol.request, active ? start : 0]))
     }
 
     func sendSharedInput(_ event: SharedInputEvent) {
-        guard sharedInputActive, let payload = try? sharedInputEncoder.encode(event) else { return }
-        sendSharedInputPacket(Data([SharedInputProtocol.event]) + payload)
+        guard sharedInputActive else { return }
+        if peerSupportsCompactMove, let move = event.compactMove {
+            sendSharedInputPacket(move)
+        } else if let payload = try? sharedInputEncoder.encode(event) {
+            sendSharedInputPacket(Data([SharedInputProtocol.event]) + payload)
+        }
     }
 
     private func sendSharedInputPacket(_ payload: Data) {
@@ -417,16 +398,18 @@ final class ReceiverSession {
     private var trustedConnection = false
     private var sharedInputActive = false
     private let sharedInputDecoder = JSONDecoder()
+    private var moves = SharedMoveBatch()
+
     private var sharedInputRequest: UUID?
     var onCombinedVideo: (() -> Void)?
     private var combinedVideo = false
+    private(set) var resumeWithKeyframe = false
     var onDesktopSlide: ((CGFloat) -> Void)?
     var onSharedInputStart: ((@escaping (SharedInputProtocol.Result) -> Void) -> Void)?
     var onSharedInputEvent: ((SharedInputEvent) -> Void)?
     var onSharedInputStop: ((Bool) -> Void)?
     private var separatePointer = false
     private var receivedFirstFrame = false
-    private var inputOnlySession = false
     private var stopped = false
     var onCode: ((PairingCode) -> Void)?
     var onNumericCode: ((String) -> Void)?
@@ -512,11 +495,12 @@ final class ReceiverSession {
     private func accept(_ connection: NWConnection) {
         let wire = FrameWire(connection)
         peer = wire
+        wire.onInputBatchEnd = { [weak self] in self?.deliverMove() }
         wire.onClose = { [weak self] in self?.releasePeer($0) }
         wire.onPacket = { [weak self] in self?.receive($0) }
         wire.start()
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(20)) { [weak self, weak wire] in
-            guard let self, let wire, self.peer === wire, !self.numericPeer, !self.receivedFirstFrame, !self.inputOnlySession else { return }
+            guard let self, let wire, self.peer === wire, !self.numericPeer, !self.receivedFirstFrame else { return }
             self.releasePeer("未收到画面，等待主机重新连接。")
         }
     }
@@ -573,6 +557,14 @@ final class ReceiverSession {
                 onPointerMode?(separatePointer)
                 return
             }
+            // Authenticate every packet in order. Only adjacent absolute
+            // moves may replace each other. Clicks and drags are barriers.
+            if peer.readingInput, sharedInputActive, mode == .thunderbolt, trustedConnection,
+               let move = SharedInputEvent.decodeMove(plaintext) {
+                if let prior = moves.store(move) { onSharedInputEvent?(prior) }
+                return
+            }
+            deliverMove()
             if plaintext.first == SharedInputProtocol.request || plaintext.first == SharedInputProtocol.event {
                 try receiveSharedInput(plaintext, from: peer)
                 return
@@ -594,7 +586,13 @@ final class ReceiverSession {
                 onPointer?(update)
                 return
             }
-            guard !inputOnlySession, plaintext.first == VideoEncoder.frameTag else { throw ConnectionProblem("视频消息无效。") }
+            guard plaintext.first == VideoEncoder.frameTag else { throw ConnectionProblem("视频消息无效。") }
+            // Already encoded frames may arrive after the display has been
+            // hidden. The negotiated resume frame starts a new reference chain.
+            if resumeWithKeyframe && sharedInputActive {
+                acknowledge(peer)
+                return
+            }
             if let sample = try builder.sample(for: plaintext.dropFirst()), let onSample {
                 receivedFirstFrame = true
                 onSample(sample) { [weak self, weak peer] in
@@ -609,26 +607,27 @@ final class ReceiverSession {
         }
     }
 
+    private func deliverMove() {
+        guard let move = moves.take() else { return }
+        if sharedInputActive { onSharedInputEvent?(move) }
+    }
+
     private func receiveSharedInput(_ plaintext: Data, from peer: FrameWire) throws {
         guard mode == .thunderbolt, trustedConnection else {
             throw ConnectionProblem("此连接未获准共享键盘鼠标。")
         }
         if plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.prepareCombined]),
-           !receivedFirstFrame, !inputOnlySession {
+           !receivedFirstFrame {
             combinedVideo = true
             onCombinedVideo?()
             return
         }
-        if plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.prepareInputOnly]), !receivedFirstFrame {
-            inputOnlySession = true
-            try sendSharedInputResult(.inputOnlyReady, to: peer)
-            return
-        }
-        guard receivedFirstFrame || inputOnlySession else {
-            throw ConnectionProblem("接收端尚未准备好键鼠共用。")
+        guard receivedFirstFrame else {
+            throw ConnectionProblem("接收端尚未准备好接收键鼠输入。")
         }
         if plaintext.first == SharedInputProtocol.request {
-            guard plaintext.count == 2, plaintext[1] <= 1 else {
+            let sync = combinedVideo && plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.controlWithResumeFrame])
+            guard plaintext.count == 2, plaintext[1] <= 1 || sync else {
                 throw ConnectionProblem("键鼠控制请求无效。")
             }
             if plaintext[1] == 0 {
@@ -644,17 +643,23 @@ final class ReceiverSession {
                     try sendSharedInputResult(.unavailable, to: peer)
                     return
                 }
+                resumeWithKeyframe = sync
                 onSharedInputStart { [weak self, weak peer] result in
                     guard let self, let peer, self.peer === peer, self.sharedInputRequest == request else { return }
                     self.sharedInputRequest = nil
                     self.sharedInputActive = result == .active
+                    if !self.sharedInputActive { self.resumeWithKeyframe = false }
+                    peer.readingInput = self.sharedInputActive
                     do { try self.sendSharedInputResult(result, to: peer) }
                     catch { self.releasePeer(error.localizedDescription) }
                 }
             }
-        } else if sharedInputActive, plaintext.count <= 512,
-                  let event = try? sharedInputDecoder.decode(SharedInputEvent.self, from: plaintext.dropFirst()) {
-            onSharedInputEvent?(event)
+        } else if sharedInputActive, plaintext.count <= 512 {
+            if let move = SharedInputEvent.decodeMove(plaintext) {
+                onSharedInputEvent?(move)
+            } else if let event = try? sharedInputDecoder.decode(SharedInputEvent.self, from: plaintext.dropFirst()) {
+                onSharedInputEvent?(event)
+            }
         }
     }
 
@@ -668,7 +673,10 @@ final class ReceiverSession {
     private func stopSharedInput(resumeVideo: Bool = true) {
         guard sharedInputActive || sharedInputRequest != nil else { return }
         sharedInputRequest = nil
+        moves = SharedMoveBatch()
+        peer?.readingInput = false
         sharedInputActive = false
+        resumeWithKeyframe = false
         onSharedInputStop?(resumeVideo)
     }
 
@@ -689,7 +697,7 @@ final class ReceiverSession {
             numericStage = .reveal(exchange, Data(data.dropFirst()))
             peer.send(NumericMessage.receiverCommitment.packet(exchange.commitment))
             DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(85)) { [weak self, weak peer] in
-                guard let self, let peer, self.peer === peer, !self.receivedFirstFrame, !self.inputOnlySession else { return }
+                guard let self, let peer, self.peer === peer, !self.receivedFirstFrame else { return }
                 self.releasePeer("数字配对超时，等待下一次连接。")
             }
         case .reveal(let exchange, let commitment):
@@ -733,7 +741,6 @@ final class ReceiverSession {
         separatePointer = false
         receivedFirstFrame = false
         combinedVideo = false
-        inputOnlySession = false
         if !stopped {
             onIdle?(reason)
         }

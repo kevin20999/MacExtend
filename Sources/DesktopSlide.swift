@@ -7,6 +7,10 @@ import CoreVideo
 final class DesktopSlideSurface: NSView {
     private static let levels: [CGFloat] = [0.12, 0.34, 0.12, 0.34, 0.34, 0.12, 0.34, 0.12]
 
+    // Returning from a host window must not consume the first press of
+    // a double-click just to activate the control surface.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func draw(_ dirtyRect: NSRect) {
         for (index, level) in Self.levels.enumerated() {
             NSColor(srgbRed: level, green: level, blue: level, alpha: 1).setFill()

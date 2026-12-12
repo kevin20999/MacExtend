@@ -1,0 +1,72 @@
+import AppKit
+
+@main
+enum InputLayoutTests {
+    static func main() {
+        for x in [0.0, 0.2, 0.5, 1.0] {
+            let event = SharedInputEvent(kind: .move, x: x, y: 1 - x, flags: 0x10000200)
+            let packet = event.compactMove!
+            let sliced = (Data([1,2]) + packet).dropFirst(2)
+            let decoded = SharedInputEvent.decodeMove(sliced)!
+            precondition(decoded.flags == event.flags && decoded.kind == .move)
+            precondition(abs(decoded.x - x) <= 1 / 65535 && abs(decoded.y - (1-x)) <= 1 / 65535)
+            precondition(SharedInputEvent.decodeMove(packet.dropLast()) == nil)
+            precondition(SharedInputEvent.decodeMove(Data([6]) + (try! JSONEncoder().encode(event))) == nil)
+        }
+        precondition(SharedInputEvent(kind: .move, x: .nan).compactMove == nil)
+        precondition(SharedInputEvent(kind: .drag).compactMove == nil)
+        precondition(SharedInputEvent(kind: .down).compactMove == nil)
+        print("PASS compact motion, modifier flags, old wire format and invalid packets")
+        var clicks = SharedMouseClicks()
+        func mouse(_ kind: SharedInputEvent.Kind, _ count: Int32, _ code: UInt16 = 0) -> (Int64, Int64) {
+            let event = CGEvent(mouseEventSource: nil, mouseType: kind == .down ? .leftMouseDown : .leftMouseUp,
+                                mouseCursorPosition: .zero, mouseButton: .left)!
+            clicks.apply(SharedInputEvent(kind: kind, code: code, count: count), to: event)
+            return (event.getIntegerValueField(.mouseEventNumber), event.getIntegerValueField(.mouseEventClickState))
+        }
+        let press = mouse(.down, 1)
+        precondition(press.0 != 0 && press.1 == 1 && mouse(.up, 0) == press)
+        let secondPress = mouse(.down, 2)
+        let otherButton = mouse(.down, 1, 1)
+        precondition(secondPress.0 != press.0 && secondPress.1 == 2)
+        precondition(mouse(.drag, 0) == secondPress && mouse(.up, 1, 1) == otherButton)
+        precondition(mouse(.up, 0) == secondPress)
+        clicks.reset()
+        precondition(mouse(.down, 1).1 == 1)
+        print("PASS double click, matched press/release, drag, independent buttons and reset")
+        var moves = SharedMoveBatch()
+        precondition(moves.store(SharedInputEvent(kind: .move, x: 0.1)) == nil)
+        precondition(moves.store(SharedInputEvent(kind: .move, x: 0.2)) == nil)
+        let beforeShift = moves.store(SharedInputEvent(kind: .move, x: 0.3, flags: 0x20000))
+        precondition(beforeShift?.x == 0.2 && beforeShift?.flags == 0)
+        precondition(moves.take()?.x == 0.3 && moves.take() == nil)
+        precondition(moves.store(SharedInputEvent(kind: .move, x: 0.4)) == nil)
+        precondition(moves.take()?.x == 0.4)
+        print("PASS adjacent moves, modifier boundary and draining before another event")
+        let frame = CGRect(x: 1512, y: -200, width: 1440, height: 900)
+        let middle = CGPoint(x: frame.midX, y: frame.midY)
+        var motion = SharedPointerMotion()
+        func read(_ point: CGPoint, dragging: Bool = false) -> SharedInputEvent? {
+            motion.sample(location: point, frame: frame, dragging: dragging, flags: 0x20000)
+        }
+        let first = read(middle)!
+        precondition(first.kind == .move && first.x == 0.5 && first.y == 0.5 && first.flags == 0x20000)
+        precondition(read(middle) == nil)
+        let next = CGPoint(x: middle.x + 45, y: frame.maxY - 90)
+        precondition(read(next, dragging: true) == nil)
+        precondition(read(next)?.y == 0.1 && read(next) == nil)
+        precondition(read(.zero) == nil)
+        motion.reset()
+        precondition(read(next) != nil)
+        print("PASS timer and AppKit deduplication, drag protection, re-entry, coordinate mapping")
+
+        precondition(ConnectionUse(rawValue: 0) == .display)
+        precondition(ConnectionUse(rawValue: 1) == nil)
+        precondition(ConnectionUse(rawValue: 2) == .combined)
+        precondition(!ConnectionUse.display.sharesInput && ConnectionUse.combined.sharesInput)
+        let a = InputDisplay(id: "a", name: "Mac", frame: frame)
+        let b = InputDisplay(id: "b", name: "Studio", frame: CGRect(x: 0, y: -1440, width: 2560, height: 1440))
+        precondition(InputDisplay.signature([a,b]) == InputDisplay.signature([b,a]))
+        print("PASS stable mode IDs, input isolation and display arrangement key")
+    }
+}

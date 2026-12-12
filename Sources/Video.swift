@@ -150,15 +150,16 @@ final class VideoEncoder {
         if let session { VTCompressionSessionInvalidate(session) }
     }
 
-    func encode(_ image: CVImageBuffer, at timestamp: CMTime,
+    func encode(_ image: CVImageBuffer, at timestamp: CMTime, forceKeyframe: Bool = false,
                 completion: @escaping (Result<Data?, Error>) -> Void) {
         guard let session else {
             DispatchQueue.main.async { completion(.failure(ConnectionProblem("编码器已经关闭。"))) }
             return
         }
+        let properties = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: image, presentationTimeStamp: timestamp,
-            duration: CMTime(value: 1, timescale: VideoSize.fps), frameProperties: nil,
+            duration: CMTime(value: 1, timescale: VideoSize.fps), frameProperties: properties,
             infoFlagsOut: nil) { [codec] status, flags, sample in
                 let result: Result<Data?, Error>
                 if status != noErr {

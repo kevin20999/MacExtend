@@ -66,9 +66,10 @@ struct NearbyReceiver: Equatable {
 
     let wiredID: UUID?
     let supportsSharedInput: Bool
-    let supportsInputOnly: Bool
     let supportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
+    let supportsCompactMove: Bool
+    let supportsResumeFrame: Bool
 
     static func service(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> NWListener.Service {
         let label = Host.current().localizedName ?? "Mac"
@@ -76,24 +77,27 @@ struct NearbyReceiver: Equatable {
         if mode == .thunderbolt {
             record["wired-id"] = WiredTrust.receiverID.uuidString
             record["shared-input"] = "1"
-            record["input-only"] = "1"
             record["persistent-video"] = "1"
             record["desktop-slide"] = "1"
+            record["compact-move"] = "1"
+            record["resume-frame"] = "1"
         }
         return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(record))
     }
 
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
-         wiredID: UUID? = nil, supportsSharedInput: Bool = false, supportsInputOnly: Bool = false,
-         supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false) {
+         wiredID: UUID? = nil, supportsSharedInput: Bool = false,
+         supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false,
+         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false) {
         self.name = name
         self.address = address
         self.port = port
         self.mode = mode
         self.wiredID = mode == .thunderbolt ? wiredID : nil
         self.supportsSharedInput = self.wiredID != nil && supportsSharedInput
-        self.supportsInputOnly = self.supportsSharedInput && supportsInputOnly
+        self.supportsCompactMove = self.supportsSharedInput && supportsCompactMove
         self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
+        self.supportsResumeFrame = self.supportsPersistentVideo && supportsResumeFrame
         self.supportsDesktopSlide = self.supportsPersistentVideo && supportsDesktopSlide
     }
 
@@ -109,11 +113,12 @@ struct NearbyReceiver: Equatable {
         var wiredID: UUID?
         if case .string(let id)? = record.getEntry(for: "wired-id") { wiredID = UUID(uuidString: id) }
         let supportsSharedInput = record.getEntry(for: "shared-input") == .string("1")
-        let supportsInputOnly = record.getEntry(for: "input-only") == .string("1")
         let supportsPersistentVideo = record.getEntry(for: "persistent-video") == .string("1")
         self.init(name: name, address: address, port: port, mode: mode, wiredID: wiredID,
-                  supportsSharedInput: supportsSharedInput, supportsInputOnly: supportsInputOnly,
+                  supportsSharedInput: supportsSharedInput,
                   supportsPersistentVideo: supportsPersistentVideo,
-                  supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"))
+                  supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"),
+                  supportsCompactMove: record.getEntry(for: "compact-move") == .string("1"),
+                  supportsResumeFrame: record.getEntry(for: "resume-frame") == .string("1"))
     }
 }

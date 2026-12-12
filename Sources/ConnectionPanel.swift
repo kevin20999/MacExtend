@@ -15,7 +15,6 @@ private extension ConnectionUse {
     var title: String {
         switch self {
         case .display: return "纯扩展屏"
-        case .keyboardMouse: return "键鼠共用"
         case .combined: return "扩展屏＋键鼠"
         }
     }
@@ -23,7 +22,6 @@ private extension ConnectionUse {
     var symbol: String {
         switch self {
         case .display: return "rectangle.on.rectangle"
-        case .keyboardMouse: return "keyboard"
         case .combined: return "display"
         }
     }
@@ -168,10 +166,10 @@ struct ConnectionPanel: View {
                 }
             }
             .padding(.horizontal, 34)
-            .padding(.top, 45)
-            .padding(.bottom, 40)
+            .padding(.top, 35)
+            .padding(.bottom, 32)
         }
-        .frame(minWidth: 640, minHeight: 561)
+        .frame(minWidth: 640, minHeight: 486)
         .background(theme == .dark ? Color(white: 0.13) : Color(white: 0.97))
         .ignoresSafeArea()
     }
@@ -233,10 +231,9 @@ struct ConnectionPanel: View {
             } else {
                 VStack(spacing: 0) {
                     modeRow(.display)
-                    modeRow(.keyboardMouse)
                     modeRow(.combined)
                 }
-                .padding(.top, 36)
+                .padding(.top, 22)
                 .frame(maxHeight: .infinity)
             }
             Text(app.status)
@@ -257,14 +254,11 @@ struct ConnectionPanel: View {
         let active = app.connected && use == mode
         switch use {
         case .display: return active ? "可将窗口拖到扩展屏" : "把另一台 Mac 当副屏"
-        case .keyboardMouse:
-            guard active else { return "一套键鼠控制两台 Mac" }
-            return app.sharedInputRequested ? "从右边缘移回主机" : "移到主机左边缘开始控制"
         case .combined:
             if active && !app.hasControlSpace {
                 return app.sharedInputRequested ? "按 ⌃⌥Esc 返回扩展桌面" : "点下方按钮切换桌面"
             }
-            return active && app.sharedInputRequested ? "反向横滑返回扩展桌面" : "四指横滑切换桌面"
+            return active && app.sharedInputRequested ? "反向横滑返回扩展桌面" : "在扩展屏上四指横滑"
         }
     }
 
@@ -302,7 +296,7 @@ struct ConnectionPanel: View {
                     .accessibilityHidden(true)
             }
             .foregroundColor(.primary)
-            .frame(maxWidth: .infinity, minHeight: 79, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 84, maxHeight: .infinity)
             .overlay(Color.primary.opacity(0.11).frame(height: 1), alignment: .bottom)
             .contentShape(Rectangle())
             .opacity(disabled && !selected ? 0.72 : 1)
@@ -313,8 +307,7 @@ struct ConnectionPanel: View {
     }
 
     private var switchTitle: String {
-        if mode == .keyboardMouse { return app.sharedInputRequested ? "返回主机" : "操作 Intel" }
-        return app.sharedInputRequested ? "返回扩展桌面" : "切到 Intel 桌面"
+        return app.sharedInputRequested ? "返回扩展桌面" : "切到接收端桌面"
     }
 
     private var hostActions: some View {

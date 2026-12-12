@@ -16,7 +16,7 @@ enum MacExtend {
 }
 
 final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 701, height: 561),
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 701, height: 486),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
     #if arch(x86_64)
@@ -45,16 +45,12 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     func supports(_ use: ConnectionUse) -> Bool {
         guard use.sharesInput else { return true }
         guard !useDirectCode, let selectedReceiver else { return false }
-        return selectedReceiver.supportsSharedInput && (use.sendsVideo || selectedReceiver.supportsInputOnly)
+        return selectedReceiver.supportsSharedInput
     }
 
     private var hostedDisplayID: CGDirectDisplayID?
     private var sharedInputWindow: SharedInputWindow?
     var hasControlSpace: Bool { sharedInputWindow?.usesDedicatedSpace == true }
-    private var inputOnlyScreenSize: CGSize?
-    private var inputOnlyHostScreen: NSScreen?
-    private var sharedInputMonitor: Timer?
-    private var sharedInputCrossing = SharedInputCrossing()
     @Published private(set) var sharedInputRequested = false
     private var pendingSpaceStops = 0
     private var sharedInputReceiver: SharedInputReceiver?
@@ -125,7 +121,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         window.toolbar = NSToolbar(identifier: "MacExtend.Connection")
         window.toolbarStyle = .unified
         window.titlebarSeparatorStyle = .none
-        window.contentMinSize = NSSize(width: 640, height: 561)
+        window.contentMinSize = NSSize(width: 640, height: 486)
         window.isReleasedWhenClosed = false
         let content = NSHostingView(rootView: ConnectionPanel(app: self))
         if #available(macOS 13.3, *) { content.safeAreaRegions = [] }
@@ -253,31 +249,26 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 }
                 if connectionUse.sharesInput {
                     guard target.mode == .thunderbolt, target.supportsSharedInput else {
-                        throw ConnectionProblem("键鼠共用需要雷雳连接，两台 Mac 都要使用支持键鼠的版本。")
-                    }
-                    if !connectionUse.sendsVideo, !target.supportsInputOnly {
-                        throw ConnectionProblem("接收端版本还不支持独立键鼠共用。")
+                        throw ConnectionProblem("扩展屏＋键鼠需要雷雳连接，两台 Mac 都要使用支持键鼠的版本。")
                     }
                 }
                 session = HostSession(nearby: target, local: try localAddress(for: target.address, mode: target.mode),
                                       connectionUse: connectionUse)
             } else {
                 guard !connectionUse.sharesInput else {
-                    throw ConnectionProblem("键鼠共用需要从列表选择已通过雷雳发现的接收端。")
+                    throw ConnectionProblem("扩展屏＋键鼠需要从列表选择已通过雷雳发现的接收端。")
                 }
                 let code = try PairingCode(text: text)
                 session = HostSession(code: code, local: try localAddress(for: code.address, mode: code.mode))
             }
-            if connectionUse.sendsVideo {
-                guard #available(macOS 12.3, *) else {
-                    throw ConnectionProblem("扩展屏主机需要 macOS 12.3 或更新版本。")
-                }
-                guard CGPreflightScreenCaptureAccess() else {
-                    show("请在「系统设置 → 隐私与安全 → 屏幕与系统音频录制」允许 Mac 扩展屏，再重新打开程序。")
-                    launchSession?.publishState("screen-recording-required")
-                    CGRequestScreenCaptureAccess()
-                    return
-                }
+            guard #available(macOS 12.3, *) else {
+                throw ConnectionProblem("扩展屏主机需要 macOS 12.3 或更新版本。")
+            }
+            guard CGPreflightScreenCaptureAccess() else {
+                show("请在「系统设置 → 隐私与安全 → 屏幕与系统音频录制」允许 Mac 扩展屏，再重新打开程序。")
+                launchSession?.publishState("screen-recording-required")
+                CGRequestScreenCaptureAccess()
+                return
             }
             host = session
             launchSession?.publishState("connecting")
@@ -312,24 +303,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 }
                 self?.launchSession?.publishState("sending \(size.width)x\(size.height)")
             }
-            session.onInputOnlyReady = { [weak self] size in
-                guard let self else { return }
-                self.inputOnlyScreenSize = size
-                self.connected = true
-                self.show("")
-                self.launchSession?.publishState("input-only-ready")
-                self.startSharedInputMonitor()
-            }
             session.onStop = { [weak self] reason in
                 guard let self else { return }
                 self.host = nil
                 self.hostedDisplayID = nil
-                self.stopSharedInputMonitor()
                 self.sharedInputRequested = false
                 self.pendingSpaceStops = 0
                 self.closeSharedInputWindow()
                 self.connected = false
-                self.inputOnlyScreenSize = nil
                 self.enteringDigits = false
                 self.input = ""
                 if !self.useDirectCode, !self.nearbyChoices.contains(where: { $0 == self.selectedReceiver }) {
@@ -352,40 +333,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func startSharedInputMonitor() {
-        guard sharedInputMonitor == nil, host?.canShareInput == true,
-              inputOnlyScreenSize != nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.checkSharedInputCrossing() }
-        sharedInputMonitor = timer
-        RunLoop.main.add(timer, forMode: .common)
-        checkSharedInputCrossing()
-    }
-
-    private func stopSharedInputMonitor() {
-        sharedInputMonitor?.invalidate()
-        sharedInputMonitor = nil
-        sharedInputCrossing = SharedInputCrossing()
-    }
-
-    private func exposedLeftEdge(at pointer: CGPoint) -> NSScreen? {
-        let screens = NSScreen.screens
-        guard let screen = screens.first(where: { $0.frame.contains(pointer) }),
-              pointer.x <= screen.frame.minX + 1,
-              pointer.y > screen.frame.minY + 6, pointer.y < screen.frame.maxY - 6,
-              !screens.contains(where: { $0.frame.contains(CGPoint(x: screen.frame.minX - 1, y: pointer.y)) })
-        else { return nil }
-        return screen
-    }
-
-    private func checkSharedInputCrossing() {
-        guard inputOnlyScreenSize != nil, sharedInputWindow == nil else { return }
-        let edge = exposedLeftEdge(at: NSEvent.mouseLocation)
-        if let screen = edge, !sharedInputRequested { inputOnlyHostScreen = screen }
-        if let activate = sharedInputCrossing.update(inside: edge != nil, dragging: NSEvent.pressedMouseButtons != 0) {
-            if activate || inputOnlyHostScreen != nil { setSharedInput(activate) }
-        }
-    }
-
     private func prepareCombinedDesktopSpace(for host: HostSession) {
         guard host.supportsCombinedDesktopSpaces, NSScreen.screensHaveSeparateSpaces,
               let screen = hostedScreen() else {
@@ -396,7 +343,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             send: { [weak host] in host?.sendSharedInput($0) },
             end: { [weak self] in self?.sharedInputWindow?.selectExtensionSpace() })
         sharedInputWindow = inputWindow
-        host.onPointerBoundary = { [weak inputWindow] in inputWindow?.updatePointerOwnership() }
+        host.onPointerBoundary = { [weak inputWindow] in inputWindow?.updatePointerOwnership(sampleMovement: true) }
         preparingSpace = true
         host.setVideoOutputPaused(true)
         inputWindow.onSpacePrepared = { [weak self, weak host] in
@@ -434,14 +381,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         let dedicated = sharedInputWindow?.usesDedicatedSpace == true
         if dedicated { host.setVideoOutputPaused(active) }
         if active {
-            show("正在切换到 Intel 桌面…")
+            show("正在切换到接收端桌面…")
         } else if dedicated {
             pendingSpaceStops += 1
             show("")
         } else {
             closeSharedInputWindow()
         }
-        host.requestSharedInput(active)
+        host.requestSharedInput(active, videoPaused: dedicated && active)
     }
 
     private func closeSharedInputWindow() {
@@ -449,7 +396,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         host?.onPointerBoundary = nil
         sharedInputWindow?.close()
         sharedInputWindow = nil
-        inputOnlyHostScreen = nil
         preparingSpace = false
     }
 
@@ -464,12 +410,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 }
                 return
             }
-            let remoteSize = inputOnlyScreenSize
-            guard let screen = remoteSize == nil ? hostedScreen() : (inputOnlyHostScreen ?? NSScreen.main) else {
+            guard let screen = hostedScreen() else {
                 setSharedInput(false)
                 return
             }
-            let inputWindow = SharedInputWindow(screen: screen, remoteSize: remoteSize, send: { [weak host] event in
+            let inputWindow = SharedInputWindow(screen: screen, send: { [weak host] event in
                 host?.sendSharedInput(event)
             }, end: { [weak self] in self?.setSharedInput(false) })
             sharedInputWindow = inputWindow
@@ -488,8 +433,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             sharedInputRequested = false
             closeSharedInputWindow()
             show("")
-        case .inputOnlyReady:
-            break
         case .needsPermission, .unavailable:
             guard sharedInputRequested else { return }
             sharedInputRequested = false
@@ -521,7 +464,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         window.orderOut(nil)
         launchSession?.publishState("receiving-shared-input")
         if persistentCombinedVideo, let viewer {
-            viewer.revealLocalDesktop()
+            viewer.revealLocalDesktop(resetStream: receiver?.resumeWithKeyframe == true)
             complete(.active)
         } else {
             dismissVideo(restoreControls: false) { complete(.active) }
@@ -777,7 +720,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 }
 
-final class VideoWindow: NSWindow, NSWindowDelegate {
+final class VideoWindow: NSPanel, NSWindowDelegate {
     private let renderer = AVSampleBufferDisplayLayer()
     private let pointerLayer = CALayer()
     private let videoSize: CGSize
@@ -810,10 +753,16 @@ final class VideoWindow: NSWindow, NSWindowDelegate {
         self.videoSize = videoSize
         self.intendedScreen = screen
         self.persistent = persistent
-        let style: NSWindow.StyleMask = persistent ? .borderless : [.titled, .closable, .resizable, .fullSizeContentView]
+        // A regular window can be ordered but off-Space while a different
+        // application owns a fullscreen Space. The panel must be nonactivating
+        // at creation, including the interactive preview before we become key.
+        let style: NSWindow.StyleMask = persistent
+            ? [.borderless, .nonactivatingPanel]
+            : [.titled, .closable, .resizable, .fullSizeContentView]
         let bounds = persistent ? screen.frame : screen.visibleFrame
         super.init(contentRect: bounds, styleMask: style,
                    backing: .buffered, defer: false)
+        hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovable = false
         acceptsMouseMovedEvents = true
@@ -821,6 +770,7 @@ final class VideoWindow: NSWindow, NSWindowDelegate {
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         if persistent {
+            canHide = false
             animationBehavior = .none
             hasShadow = false
             isOpaque = false
@@ -862,22 +812,39 @@ final class VideoWindow: NSWindow, NSWindowDelegate {
     }
 
     func showPersistentVideo() {
-        guard persistent, !isClosing, previousFallbackOptions == nil else { return }
+        guard persistent, !isClosing else { return }
+        // A player can move to a different Space while our cover is hidden.
+        // Saved presentation options do not imply the cover is still visible.
+        ignoresMouseEvents = false
         positionDesktop(at: 0)
         let foreground = NSWorkspace.shared.frontmostApplication
         if foreground?.processIdentifier != NSRunningApplication.current.processIdentifier {
             previousDesktopApp = foreground
         }
         presentationMode = "persistent-cover"
-        previousFallbackOptions = NSApp.presentationOptions
+        if previousFallbackOptions == nil { previousFallbackOptions = NSApp.presentationOptions }
         NSApp.presentationOptions = [.hideDock, .hideMenuBar]
-        makeKeyAndOrderFront(nil)
+        orderFrontRegardless()
+        makeKey()
         activateApplication()
         reportPicture()
     }
 
-    func revealLocalDesktop() {
-        guard persistent, isVisible else { return }
+    func revealLocalDesktop(resetStream: Bool = false) {
+        guard persistent, !isClosing else { return }
+        // During a reverse swipe the full-size transparent part of the
+        // preview must never intercept a click intended for the player.
+        ignoresMouseEvents = true
+        if resetStream {
+            // A hidden renderer can stop signalling readiness while the player
+            // owns the display. Discard its obsolete work and return each credit.
+            pendingRenderer?.stopRequestingMediaData()
+            pendingRenderer = nil
+            let obsolete = pendingFrames
+            pendingFrames.removeAll()
+            videoTarget.flush()
+            for frame in obsolete { frame.acknowledge() }
+        }
         displayWake.stop()
         restoreLocalCursor()
         restorePresentationOptions()
@@ -890,12 +857,11 @@ final class VideoWindow: NSWindow, NSWindowDelegate {
     // live Intel desktop, including apps that change during the gesture.
     func slideDesktop(by fraction: CGFloat, controlling: Bool) {
         guard persistent, !isClosing else { return }
-        if controlling, abs(fraction) == 1 {
-            if isVisible { orderOut(nil) }
-            return
-        }
         positionDesktop(at: fraction)
-        if controlling, !isVisible, fraction != 0 {
+        guard controlling else { return }
+        if abs(fraction) == 1 {
+            orderOut(nil)
+        } else if fraction != 0 && (!isVisible || !isOnActiveSpace || !occlusionState.contains(.visible)) {
             orderFrontRegardless()
         }
     }
@@ -1117,23 +1083,32 @@ final class VideoWindow: NSWindow, NSWindowDelegate {
         }
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if persistent, !ignoresMouseEvents, occlusionState.contains(.visible) {
+            reportPicture()
+        }
+    }
+
     private func reportPicture() {
         guard !isClosing, isVisible, hasPicture, let presentationMode else { return }
+        if persistent && (ignoresMouseEvents || !isOnActiveSpace || !occlusionState.contains(.visible)) { return }
         startKeepingDisplayAwake()
         let dockHidden = NSApp.currentSystemPresentationOptions.contains(.hideDock)
         onFullscreenPicture?("rendering-fullscreen \(Int(frame.width))x\(Int(frame.height)) \(presentationMode) dock=\(dockHidden ? "hidden" : "unconfirmed")")
     }
 
-    func display(_ sample: CMSampleBuffer, acknowledge: @escaping () -> Void) {
-        let target: AVQueuedSampleBufferRendering
+    private var videoTarget: AVQueuedSampleBufferRendering {
         if #available(macOS 14.0, *) {
-            let receiver = renderer.sampleBufferRenderer
-            if receiver.status == .failed { receiver.flush() }
-            target = receiver
-        } else {
-            if renderer.status == .failed { renderer.flush() }
-            target = renderer
+            let target = renderer.sampleBufferRenderer
+            if target.status == .failed { target.flush() }
+            return target
         }
+        if renderer.status == .failed { renderer.flush() }
+        return renderer
+    }
+
+    func display(_ sample: CMSampleBuffer, acknowledge: @escaping () -> Void) {
+        let target = videoTarget
         if pendingFrames.isEmpty, target.isReadyForMoreMediaData {
             target.enqueue(sample)
             acknowledge()

@@ -54,6 +54,8 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     private var readyFrames: [Int: Result<Data?, Error>] = [:]
     private var stopped = false
     private var videoOutputPaused = false
+    private var resumeFrame: Int?
+    private var forceKeyframe = false
     private var slideFraction: CGFloat = 0
     var onDesktopSlide: ((CGFloat) -> Void)? {
         didSet { slideFraction = 0 }
@@ -86,8 +88,21 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     }
 
     func setVideoOutputPaused(_ paused: Bool) {
+        guard videoOutputPaused != paused else { return }
         videoOutputPaused = paused
-        if paused { discardPendingFrames() }
+        if paused {
+            discardPendingFrames()
+        } else {
+            // Retire old encoder callbacks before resuming the visible Space.
+            resumeFrame = submittedFrame
+            forceKeyframe = true
+            // A static desktop may have completed its slide before AppKit
+            // reported the new Space. Do not wait for another desktop change.
+            if onDesktopSlide != nil, slideFraction == 0, latestImage != nil {
+                pendingTimestamp = CMClockGetTime(CMClockGetHostTimeClock())
+                submitPendingFrame()
+            }
+        }
     }
 
     func stop() {
@@ -143,15 +158,11 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return nil }
         let others = displays.prefix(Int(count)).filter { $0 != displayID }
-        let entries = others.map { id -> String in
-            let bounds = CGDisplayBounds(id)
-            let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
-            let identifier = uuid.map { CFUUIDCreateString(nil, $0) as String } ?? String(id)
-            return [identifier, String(Int(bounds.minX)), String(Int(bounds.minY)),
-                    String(Int(bounds.width)), String(Int(bounds.height))].joined(separator: ":")
+        let screens = others.map {
+            InputDisplay(id: InputDisplay.identifier($0), name: "", frame: CGDisplayBounds($0))
         }
-        let key = "DisplayArrangement.\(format.size.width)x\(format.size.height).\(entries.sorted().joined(separator: ","))"
-        return (key, others.map(CGDisplayBounds))
+        let key = "DisplayArrangement.\(format.size.width)x\(format.size.height).\(InputDisplay.signature(screens))"
+        return (key, screens.map(\.frame))
     }
 
     private func arrange() {
@@ -279,7 +290,10 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
             }
             guard fraction == 0 else { return }
         }
-        guard !videoOutputPaused else { return }
+        guard !videoOutputPaused else {
+            if onDesktopSlide != nil { latestImage = image }
+            return
+        }
         captureCounts.captured += 1
         offer(image, at: sampleBuffer.presentationTimeStamp)
     }
@@ -392,9 +406,11 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         submittedFrame += 1
         encodingFrames += 1
         outstandingFrames += 1
+        let sync = forceKeyframe
+        forceKeyframe = false
         encodeQueue.async { [weak self, encoder, whitePointRenderer, whitePointGains] in
             let prepared = whitePointRenderer?.render(image, gains: whitePointGains) ?? image
-            encoder.encode(prepared, at: timestamp) { [weak self] result in
+            encoder.encode(prepared, at: timestamp, forceKeyframe: sync) { [weak self] result in
                 guard let self, !self.stopped else { return }
                 self.encodingFrames -= 1
                 self.readyFrames[frame] = result
@@ -409,6 +425,18 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
             nextFrameToSend += 1
             switch result {
             case .success(let packet):
+                if let first = resumeFrame {
+                    guard nextFrameToSend - 1 >= first else { allowNextFrame(); continue }
+                    guard let packet, packet.count > 1, packet[1] > 0 else {
+                        forceKeyframe = true
+                        if !videoOutputPaused && slideFraction == 0 && pendingTimestamp == nil {
+                            pendingTimestamp = CMClockGetTime(CMClockGetHostTimeClock())
+                        }
+                        allowNextFrame()
+                        continue
+                    }
+                    resumeFrame = nil
+                }
                 if let packet {
                     captureCounts.encoded += 1
                     onFrame?(packet)

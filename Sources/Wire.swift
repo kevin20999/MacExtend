@@ -173,6 +173,13 @@ final class FrameWire {
     private let connection: NWConnection
     private var closed = false
     private static let maxPacketSize = 4 * 1024 * 1024
+    // Only the receiver opts in, after approval of a shared input session.
+    var readingInput = false
+    var onInputBatchEnd: (() -> Void)?
+    private var partial = Data()
+    private var flushPending = false
+    private var outstanding = 0
+    private static let inputChunk = 2048
     var onReady: (() -> Void)?
     var onPacket: ((Data) -> Void)?
     var onClose: ((String) -> Void)?
@@ -226,6 +233,10 @@ final class FrameWire {
     }
 
     private func readHeader() {
+        if readingInput || !partial.isEmpty {
+            readInput()
+            return
+        }
         read(count: 4) { [weak self] header in
             guard let self else { return }
             let count = header.reduce(0) { ($0 << 8) | Int($1) }
@@ -234,10 +245,75 @@ final class FrameWire {
                 return
             }
             self.read(count: count) { [weak self] body in
-                self?.onPacket?(body)
-                self?.readHeader()
+                guard let self else { return }
+                self.onPacket?(body)
+                // Permission may have been granted during this ordinary read.
+                if self.readingInput { self.onInputBatchEnd?() }
+                self.readHeader()
             }
         }
+    }
+
+    // Keep a small bounded number of short reads ready. If the main queue
+    // is busy, multiple completions can be drained in the same turn.
+    private func readInput() {
+        guard !closed else { return }
+        let depth = readingInput ? 4 : 1
+        while outstanding < depth {
+            outstanding += 1
+            connection.receive(minimumIncompleteLength: 1, maximumLength: Self.inputChunk) {
+                [weak self] data, _, _, error in
+                guard let self, !self.closed else { return }
+                self.outstanding -= 1
+                if let error {
+                    self.fail("连接中断（\(error.localizedDescription)）。")
+                } else if let data, !data.isEmpty {
+                    self.consume(data)
+                } else {
+                    self.fail("另一台 Mac 已断开。")
+                }
+            }
+        }
+    }
+
+    // A single queued flush covers completions already waiting on the main
+    // queue. There is no timer and no wait for another packet to arrive.
+    private func scheduleFlush() {
+        guard !flushPending else { return }
+        flushPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.flushPending = false
+            self.onInputBatchEnd?()
+        }
+    }
+
+    private func consume(_ data: Data) {
+        partial.append(data)
+        while partial.count >= 4 {
+            let count = partial.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            guard count > 0, count <= Self.maxPacketSize else {
+                fail("收到无效的数据包。")
+                return
+            }
+            guard partial.count >= 4 + count else {
+                // On return to video, drain already requested reads before
+                // switching back to an exact-size read for a large frame.
+                if outstanding == 0 && (!readingInput || count > Self.inputChunk) {
+                    let remaining = 4 + count - partial.count
+                    read(count: remaining) { [weak self] rest in self?.consume(rest) }
+                } else if readingInput && count <= Self.inputChunk {
+                    readInput()
+                }
+                return
+            }
+            let body = Data(partial.dropFirst(4).prefix(count))
+            partial.removeFirst(count + 4)
+            onPacket?(body)
+            if closed { return }
+            if readingInput { scheduleFlush() }
+        }
+        if readingInput || outstanding == 0 { readHeader() }
     }
 
     private func read(count: Int, completion: @escaping (Data) -> Void) {

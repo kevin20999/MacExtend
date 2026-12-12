@@ -9,6 +9,7 @@ enum FrameDelivery {
     static func main() throws {
         let codecs: [VideoCodec] = VideoCodec.preferredForReceiving == .hevc ? [.hevc, .h264] : [.h264]
         for codec in codecs {
+            try checkRapidSwitch(codec)
             try checkStillFrames(codec, wired: true)
             try checkStillFrames(codec, wired: false)
             for limit in [1, 2, 3, 4] {
@@ -30,6 +31,29 @@ enum FrameDelivery {
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         return buffer
+    }
+
+    private static func checkRapidSwitch(_ codec: VideoCodec) throws {
+        let size = VideoSize(width: 640, height: 400)!
+        let display = try HostedDisplay(format: StreamFormat(size: size, codec: codec),
+                                        maxOutstandingFrames: 3, showsCursor: false, wired: true)
+        defer { display.stop() }
+        var frames = [Data]()
+        display.onDesktopSlide = { _ in }
+        display.onFrame = { frames.append($0) }
+        display.onError = { fatalError($0) }
+        display.offer(image(110, size: size), at: CMTime(value: 1, timescale: 60))
+        // Encoder callbacks cannot run on main until this burst finishes.
+        for _ in 0..<5 {
+            display.setVideoOutputPaused(true)
+            display.setVideoOutputPaused(false)
+        }
+        let end = Date().addingTimeInterval(3)
+        while frames.isEmpty && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(frames.count == 1 && frames[0][1] > 0)
+        let sample = try VideoSampleBuilder(codec: codec).sample(for: frames[0].dropFirst())
+        precondition(sample != nil)
+        print("PASS", codec, "rapid reversal, delayed callbacks, static desktop sync")
     }
 
     private static func checkStillFrames(_ codec: VideoCodec, wired: Bool) throws {
@@ -116,6 +140,10 @@ enum FrameDelivery {
         defer { if let decoder { VTDecompressionSessionInvalidate(decoder) } }
         for (index, packet) in packets.enumerated() {
             precondition(packet.first == 2)
+            if index == packets.count - 1 {
+                precondition(packet[1] > 0)
+                if let old = decoder { VTDecompressionSessionInvalidate(old); decoder = nil }
+            }
             guard let sample = try builder.sample(for: packet.dropFirst()) else { fatalError("Missing format") }
             if decoder == nil {
                 let attrs = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
