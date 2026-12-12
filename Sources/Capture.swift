@@ -14,6 +14,8 @@ struct CaptureCounts {
 protocol DisplaySource: AnyObject {
     var captureCounts: CaptureCounts { get }
     func allowNextFrame()
+    func setVideoOutputPaused(_ paused: Bool)
+    var onDesktopSlide: ((CGFloat) -> Void)? { get set }
     func stop()
 }
 
@@ -45,6 +47,11 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     private var nextFrameToSend = 0
     private var readyFrames: [Int: Result<Data?, Error>] = [:]
     private var stopped = false
+    private var videoOutputPaused = false
+    private var slideFraction: CGFloat = 0
+    var onDesktopSlide: ((CGFloat) -> Void)? {
+        didSet { slideFraction = 0 }
+    }
     private(set) var captureCounts = CaptureCounts()
     var onDisplay: ((CGDirectDisplayID) -> Void)?
     var onFrame: ((Data) -> Void)?
@@ -68,6 +75,10 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
 
     func allowNextFrame() {
         outstandingFrames = max(0, outstandingFrames - 1)
+    }
+
+    func setVideoOutputPaused(_ paused: Bool) {
+        videoOutputPaused = paused
     }
 
     func stop() {
@@ -247,6 +258,17 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
            status != SCFrameStatus.complete.rawValue && status != SCFrameStatus.started.rawValue {
             return
         }
+        // Keep observing the compositor during control so a swipe back can
+        // move the last complete desktop frame before video resumes.
+        if let onDesktopSlide {
+            let fraction = DesktopSlideSurface.fraction(in: image, previous: slideFraction)
+            if fraction != slideFraction {
+                slideFraction = fraction
+                onDesktopSlide(fraction)
+            }
+            guard fraction == 0 else { return }
+        }
+        guard !videoOutputPaused else { return }
         captureCounts.captured += 1
         latestImage = image
         submit(image, at: sampleBuffer.presentationTimeStamp)
@@ -289,7 +311,7 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     }
 
     private func submit(_ image: CVPixelBuffer, at timestamp: CMTime) {
-        guard !lastTimestamp.isValid || timestamp > lastTimestamp else { return }
+        guard !videoOutputPaused, slideFraction == 0, !lastTimestamp.isValid || timestamp > lastTimestamp else { return }
         guard outstandingFrames < maxOutstandingFrames else {
             captureCounts.waitingForReceiver += 1
             return

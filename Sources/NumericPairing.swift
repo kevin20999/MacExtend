@@ -65,20 +65,36 @@ struct NearbyReceiver: Equatable {
     let mode: LinkMode
 
     let wiredID: UUID?
+    let supportsSharedInput: Bool
+    let supportsInputOnly: Bool
+    let supportsPersistentVideo: Bool
+    let supportsDesktopSlide: Bool
 
     static func service(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> NWListener.Service {
         let label = Host.current().localizedName ?? "Mac"
         var record = ["ip": address.ip.debugDescription, "port": String(port.rawValue), "link": mode.rawValue]
-        if mode == .thunderbolt { record["wired-id"] = WiredTrust.receiverID.uuidString }
+        if mode == .thunderbolt {
+            record["wired-id"] = WiredTrust.receiverID.uuidString
+            record["shared-input"] = "1"
+            record["input-only"] = "1"
+            record["persistent-video"] = "1"
+            record["desktop-slide"] = "1"
+        }
         return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(record))
     }
 
-    init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode, wiredID: UUID? = nil) {
+    init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
+         wiredID: UUID? = nil, supportsSharedInput: Bool = false, supportsInputOnly: Bool = false,
+         supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false) {
         self.name = name
         self.address = address
         self.port = port
         self.mode = mode
         self.wiredID = mode == .thunderbolt ? wiredID : nil
+        self.supportsSharedInput = self.wiredID != nil && supportsSharedInput
+        self.supportsInputOnly = self.supportsSharedInput && supportsInputOnly
+        self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
+        self.supportsDesktopSlide = self.supportsPersistentVideo && supportsDesktopSlide
     }
 
     init?(result: NWBrowser.Result) {
@@ -92,6 +108,12 @@ struct NearbyReceiver: Equatable {
         else { return nil }
         var wiredID: UUID?
         if case .string(let id)? = record.getEntry(for: "wired-id") { wiredID = UUID(uuidString: id) }
-        self.init(name: name, address: address, port: port, mode: mode, wiredID: wiredID)
+        let supportsSharedInput = record.getEntry(for: "shared-input") == .string("1")
+        let supportsInputOnly = record.getEntry(for: "input-only") == .string("1")
+        let supportsPersistentVideo = record.getEntry(for: "persistent-video") == .string("1")
+        self.init(name: name, address: address, port: port, mode: mode, wiredID: wiredID,
+                  supportsSharedInput: supportsSharedInput, supportsInputOnly: supportsInputOnly,
+                  supportsPersistentVideo: supportsPersistentVideo,
+                  supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"))
     }
 }
