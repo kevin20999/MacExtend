@@ -37,6 +37,7 @@ final class HostSession {
             && deliveredFirstFrame
     }
     var supportsCombinedDesktopSpaces: Bool { connectionUse == .combined && peerSupportsPersistentVideo }
+    var onDesktopMotion: (() -> Void)?
     var onPointerBoundary: (() -> Void)?
     var onSharedInputStatus: ((SharedInputProtocol.Result) -> Void)?
     private let wiredSecret: Data?
@@ -368,7 +369,10 @@ final class HostSession {
     func trackDesktopSlide(_ enabled: Bool) {
         guard supportsDesktopSlide, canShareInput else { return }
         if enabled {
-            source?.onDesktopSlide = { [weak self] in self?.sendDesktopSlide($0) }
+            source?.onDesktopSlide = { [weak self] fraction in
+                self?.onDesktopMotion?()
+                self?.sendDesktopSlide(fraction)
+            }
         } else if source?.onDesktopSlide != nil {
             source?.onDesktopSlide = nil
             sendDesktopSlide(0)

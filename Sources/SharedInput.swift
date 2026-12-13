@@ -1,5 +1,14 @@
 import AppKit
 import CoreGraphics
+import OSLog
+
+enum DesktopSwitchLog {
+    private static let logger = Logger(subsystem: "local.macextend.MacExtend", category: "DesktopSwitch")
+
+    static func event(_ label: StaticString) {
+        logger.notice("\(String(describing: label), privacy: .public)")
+    }
+}
 
 enum ConnectionUse: Int {
     // Keep the combined value stable across upgrades. The retired value 1
@@ -129,6 +138,49 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     private var initialDesktopAnchor: NSWindow?
     private var enteringSpace = false
     private var spacePrepared = false
+    private var swipeTimer: Timer?
+    private var trackingSwipe = false
+    private var lastTransition: TimeInterval = 0
+    private(set) var activatingForSwitch = false
+
+    func noteDesktopMotion() {
+        lastTransition = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func observeSwipes() {
+        guard interactiveSlide, swipeTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self, !self.closed else { timer.invalidate(); return }
+            let inside = self.frame.contains(NSEvent.mouseLocation)
+            guard inside != self.trackingSwipe else { return }
+            if !inside {
+                MacTrackpadSwipe.shared.stop()
+                self.trackingSwipe = false
+                return
+            }
+            self.trackingSwipe = MacTrackpadSwipe.shared.start { [weak self] direction, began in
+                self?.finishSwipe(direction, began: began)
+            }
+            if !self.trackingSwipe { timer.invalidate() }
+        }
+        swipeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        timer.fire()
+    }
+
+    private func finishSwipe(_ direction: SwipeDirection, began: TimeInterval) {
+        // A native transition, including one reversed halfway, wins. Only
+        // request a specific destination, never toggle a second time.
+        guard !closed, spacePrepared, trackingSwipe, began > lastTransition,
+              frame.contains(NSEvent.mouseLocation), NSEvent.pressedMouseButtons == 0,
+              let anchor = initialDesktopAnchor, anchor.isOnActiveSpace != isOnActiveSpace,
+              spaceSelected == isOnActiveSpace, spaceSelected == (direction == .right) else { return }
+        noteDesktopMotion()
+        DesktopSwitchLog.event(direction == .left ? "swipe-to-receiver" : "swipe-to-extension")
+        if direction == .left { _ = selectControlSpace() }
+        else { selectExtensionSpace() }
+    }
+
     private(set) var spaceSelected = false
     var onSpacePrepared: (() -> Void)?
     var onSpaceSelection: ((Bool) -> Void)?
@@ -233,9 +285,33 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 
     private func enter(_ window: NSWindow) {
+        // An inactive app can have its foreground request denied. Reopen
+        // the running bundle first, without bringing the settings panel up.
+        if spacePrepared, !NSApp.isActive, Bundle.main.bundleURL.pathExtension == "app" {
+            guard !activatingForSwitch else { return }
+            activatingForSwitch = true
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = false
+            config.activates = true
+            let wasSelected = spaceSelected
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) {
+                [weak self, weak window] app, _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.activatingForSwitch = false
+                    guard let window, !self.closed, self.spaceSelected == wasSelected,
+                          app?.processIdentifier == NSRunningApplication.current.processIdentifier
+                    else { return }
+                    window.makeKeyAndOrderFront(nil)
+                }
+            }
+            return
+        }
         window.makeKeyAndOrderFront(nil)
-        if #available(macOS 14.0, *) { NSApp.activate() }
-        else { NSApp.activate(ignoringOtherApps: true) }
+        if !NSApp.isActive {
+            if #available(macOS 14.0, *) { NSApp.activate() }
+            else { NSApp.activate(ignoringOtherApps: true) }
+        }
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -277,11 +353,14 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
             preparationTimeout?.cancel()
             preparationTimeout = nil
             spacePrepared = true
+            observeSwipes()
             onSpacePrepared?()
             return
         }
         guard spacePrepared, spaceSelected != isOnActiveSpace else { return }
+        noteDesktopMotion()
         spaceSelected = isOnActiveSpace
+        DesktopSwitchLog.event(spaceSelected ? "space-receiver" : "space-extension")
         if !spaceSelected {
             inputReady = false
             updatePointerOwnership()
@@ -384,6 +463,12 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     override func close() {
         guard !closed else { return }
         closed = true
+        swipeTimer?.invalidate()
+        swipeTimer = nil
+        if trackingSwipe {
+            MacTrackpadSwipe.shared.stop()
+            trackingSwipe = false
+        }
         if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
         focusObserver = nil
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
@@ -398,10 +483,46 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     private func returnKeyboardToHost() {
         guard isKeyWindow else { return }
         if !usesDedicatedSpace { send(SharedInputEvent(kind: .release)) }
+        if usesDedicatedSpace && !closed {
+            // A foreground request for an app whose windows are all on the
+            // extension can take the display back there. Restore only a
+            // visible host target. Input is already suspended independently.
+            guard NSApp.isActive, isOnActiveSpace else { return }
+            if let app = previousHostApp, !app.isTerminated,
+               hasVisibleHostWindow(for: app.processIdentifier) {
+                DesktopSwitchLog.event("restore-visible-host-app")
+                app.activate()
+            } else if let window = NSApp.orderedWindows.first(where: {
+                $0 !== self && $0 !== initialDesktopAnchor && $0.isVisible &&
+                $0.isOnActiveSpace && $0.canBecomeKey && !$0.frame.intersects(frame)
+            }) {
+                DesktopSwitchLog.event("restore-host-window")
+                window.makeKey()
+            }
+            return
+        }
         if let previousHostApp, !previousHostApp.isTerminated {
             previousHostApp.activate()
         } else {
             previousHostWindow?.makeKey()
+        }
+    }
+
+    private func hasVisibleHostWindow(for pid: pid_t) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else { return false }
+        return windows.contains { window in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  !rect.isEmpty else { return false }
+            return NSScreen.screens.contains { screen in
+                guard screen != self.screen,
+                      let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                else { return false }
+                return CGDisplayBounds(id.uint32Value).contains(CGPoint(x: rect.midX, y: rect.midY))
+            }
         }
     }
 
@@ -423,6 +544,7 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         let flags = event.modifierFlags
         if event.type == .keyDown, event.keyCode == 53,
            flags.intersection(.deviceIndependentFlagsMask) == [.control, .option] {
+            DesktopSwitchLog.event("escape-to-extension")
             end()
             return
         }

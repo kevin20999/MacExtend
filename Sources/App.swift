@@ -246,6 +246,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if sharedInputWindow?.activatingForSwitch == true { return false }
         if viewer == nil { receiverControlsHidden = false; window.makeKeyAndOrderFront(nil) }
         return true
     }
@@ -593,6 +594,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             send: { [weak host] in host?.sendSharedInput($0) },
             end: { [weak self] in self?.sharedInputWindow?.selectExtensionSpace() })
         sharedInputWindow = inputWindow
+        host.onDesktopMotion = { [weak inputWindow] in inputWindow?.noteDesktopMotion() }
         host.onPointerBoundary = { [weak inputWindow] in inputWindow?.updatePointerOwnership(sampleMovement: true) }
         preparingSpace = true
         host.setVideoOutputPaused(true)
@@ -617,6 +619,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func toggleSharedInput() {
+        DesktopSwitchLog.event("switch-button")
         if let inputWindow = sharedInputWindow, inputWindow.usesDedicatedSpace {
             if inputWindow.spaceSelected { inputWindow.selectExtensionSpace() }
             else { inputWindow.selectControlSpace() }
@@ -643,6 +646,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func closeSharedInputWindow() {
         host?.trackDesktopSlide(false)
+        host?.onDesktopMotion = nil
         host?.onPointerBoundary = nil
         sharedInputWindow?.close()
         sharedInputWindow = nil
@@ -676,6 +680,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 return
             }
             if let inputWindow = sharedInputWindow, inputWindow.usesDedicatedSpace {
+                DesktopSwitchLog.event("receiver-stopped")
                 inputWindow.selectExtensionSpace()
                 return
             }
@@ -685,6 +690,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             show("")
         case .needsPermission, .unavailable:
             guard sharedInputRequested else { return }
+            DesktopSwitchLog.event("receiver-unavailable")
             sharedInputRequested = false
             host?.setVideoOutputPaused(false)
             sharedInputWindow?.selectExtensionSpace()

@@ -2,7 +2,38 @@ import AppKit
 
 @main
 enum InputLayoutTests {
+    static func checkSwipes() {
+        var recognizer = FourFingerSwipe()
+        @discardableResult
+        func step(_ dx: Float, _ dy: Float = 0, count: Int = 4, time: Double = 1) -> SwipeDirection? {
+            let contacts = (0..<count).map { TrackpadContact(id: Int32($0), x: 0.5 + dx, y: 0.5 + dy) }
+            return recognizer.update(contacts, at: time)
+        }
+        for d: Float in [-0.24, 0.24] {
+            precondition(step(0) == nil && step(d) == nil)
+            precondition(step(0, count: 0, time: 1.4) == (d < 0 ? .left : .right))
+            precondition(step(0, count: 0) == nil)
+        }
+        for count in [3, 4, 5] {
+            step(0, count: count)
+            step(0.25, count: count)
+            if count == 4 { step(0.02) }
+            precondition(step(0, count: 0) == nil)
+        }
+        step(0)
+        step(0.2, 0.3)
+        precondition(step(0, count: 0) == nil)
+        step(0)
+        step(0.24)
+        precondition(step(0, count: 0, time: 4) == nil)
+        step(0)
+        step(0.25)
+        step(-0.25)
+        precondition(step(0, count: 0) == .left)
+    }
+
     static func main() {
+        checkSwipes()
         for x in [0.0, 0.2, 0.5, 1.0] {
             let event = SharedInputEvent(kind: .move, x: x, y: 1 - x, flags: 0x10000200)
             let packet = event.compactMove!
