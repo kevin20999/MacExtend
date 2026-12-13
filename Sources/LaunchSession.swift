@@ -14,6 +14,8 @@ struct LaunchSession {
         guard arguments.count == 3, arguments[2].hasPrefix("/") else { return nil }
         switch arguments[1] {
         case "--connect-session": role = .host
+        case "--receive-auto": role = .receiver(.automatic)
+        case "--receive-wifi": role = .receiver(.wifi)
         case "--receive-lan": role = .receiver(.localNetwork)
         case "--receive-thunderbolt": role = .receiver(.thunderbolt)
         default: return nil

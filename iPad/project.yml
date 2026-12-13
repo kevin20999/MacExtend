@@ -1,0 +1,32 @@
+name: MacExtendPad
+options:
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  MacExtendPad:
+    type: application
+    platform: iOS
+    sources:
+      - Receiver.swift
+      - PadProtocol.swift
+      - ../Sources/Wire.swift
+      - ../Sources/NumericPairing.swift
+      - ../Sources/Video.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kevin20999.MacExtend.Pad
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "0.1"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Mac 扩展屏
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSBonjourServices: [_mxpad._tcp]
+        NSLocalNetworkUsageDescription: 通过 Wi-Fi 接收已确认配对的 Mac 扩展桌面。

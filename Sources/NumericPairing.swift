@@ -57,6 +57,7 @@ struct NumericExchange {
     }
 }
 
+#if os(macOS)
 struct NearbyReceiver: Equatable {
     static let serviceType = "_macextend._tcp"
     let name: String
@@ -72,9 +73,13 @@ struct NearbyReceiver: Equatable {
     let supportsResumeFrame: Bool
 
     static func service(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> NWListener.Service {
-        let label = Host.current().localizedName ?? "Mac"
+        let label = (Host.current().localizedName ?? "Mac") + (mode == .thunderbolt ? " TB" : "")
+        return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(record(address: address, port: port, mode: mode)))
+    }
+
+    static func record(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> [String: String] {
         var record = ["ip": address.ip.debugDescription, "port": String(port.rawValue), "link": mode.rawValue]
-        if mode == .thunderbolt {
+        if mode.supportsTrustedInput {
             record["wired-id"] = WiredTrust.receiverID.uuidString
             record["shared-input"] = "1"
             record["persistent-video"] = "1"
@@ -82,7 +87,7 @@ struct NearbyReceiver: Equatable {
             record["compact-move"] = "1"
             record["resume-frame"] = "1"
         }
-        return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(record))
+        return record
     }
 
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
@@ -93,7 +98,7 @@ struct NearbyReceiver: Equatable {
         self.address = address
         self.port = port
         self.mode = mode
-        self.wiredID = mode == .thunderbolt ? wiredID : nil
+        self.wiredID = mode.supportsTrustedInput ? wiredID : nil
         self.supportsSharedInput = self.wiredID != nil && supportsSharedInput
         self.supportsCompactMove = self.supportsSharedInput && supportsCompactMove
         self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
@@ -108,13 +113,15 @@ struct NearbyReceiver: Equatable {
               case .string(let portText)? = record.getEntry(for: "port"),
               case .string(let link)? = record.getEntry(for: "link"),
               let address = IPv4Address(ip), let number = UInt16(portText), number > 0,
-              let port = NWEndpoint.Port(rawValue: number), let mode = LinkMode(rawValue: link)
+              let port = NWEndpoint.Port(rawValue: number), let mode = LinkMode(rawValue: link), mode != .automatic
         else { return nil }
         var wiredID: UUID?
         if case .string(let id)? = record.getEntry(for: "wired-id") { wiredID = UUID(uuidString: id) }
         let supportsSharedInput = record.getEntry(for: "shared-input") == .string("1")
         let supportsPersistentVideo = record.getEntry(for: "persistent-video") == .string("1")
-        self.init(name: name, address: address, port: port, mode: mode, wiredID: wiredID,
+        let suffix = mode == .usb ? " USB-C" : mode == .thunderbolt ? " TB" : ""
+        let displayName = !suffix.isEmpty && name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
+        self.init(name: displayName, address: address, port: port, mode: mode, wiredID: wiredID,
                   supportsSharedInput: supportsSharedInput,
                   supportsPersistentVideo: supportsPersistentVideo,
                   supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"),
@@ -122,3 +129,4 @@ struct NearbyReceiver: Equatable {
                   supportsResumeFrame: record.getEntry(for: "resume-frame") == .string("1"))
     }
 }
+#endif

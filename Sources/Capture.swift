@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -21,10 +22,18 @@ protocol DisplaySource: AnyObject {
 
 @available(macOS 12.3, *)
 final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDelegate {
+    private let pad: Bool
     private let format: StreamFormat
     private let maxOutstandingFrames: Int
     private let showsCursor: Bool
-    private let encoder: VideoEncoder
+    private let encoder: VideoEncoder?
+    private let inkContext: CIContext?
+    private var inkQuality = InkQuality()
+    private var inkStill = false
+    private var inkStreamSettings: SCStreamConfiguration?
+    private var inkSize: CGSize {
+        inkQuality.scale.dimensions(landscape: format.size.width > format.size.height)
+    }
     private let encodeQueue = DispatchQueue(label: "local.macextend.encode", qos: .userInteractive)
     private var virtualDisplay: NSObject?
     private var stream: SCStream?
@@ -61,21 +70,24 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         didSet { slideFraction = 0 }
     }
     private(set) var captureCounts = CaptureCounts()
+    var onInkWarning: ((String) -> Void)?
     var onDisplay: ((CGDirectDisplayID) -> Void)?
     var onFrame: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool, wired: Bool) throws {
+    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool, wired: Bool, ink: Bool = false, pad: Bool = false) throws {
+        self.pad = pad
         self.format = format
         self.maxOutstandingFrames = maxOutstandingFrames
         self.showsCursor = showsCursor
-        self.refinesStillFrames = wired && format.codec == .hevc && maxOutstandingFrames > 1
-        self.encoder = try VideoEncoder(format: format, wired: wired)
+        self.refinesStillFrames = !ink && wired && format.codec == .hevc && maxOutstandingFrames > 1
+        self.inkContext = ink ? CIContext(options: [.cacheIntermediates: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!]) : nil
+        self.encoder = ink ? nil : try VideoEncoder(format: format, wired: wired, fps: pad ? 30 : VideoSize.fps)
     }
 
     func start() throws {
         let size = format.size
-        virtualDisplay = CreateExtensionDisplay(UInt32(size.width), UInt32(size.height), format.highDPI, &displayID)
+        virtualDisplay = CreateExtensionDisplay(UInt32(size.width), UInt32(size.height), format.highDPI, inkContext != nil, pad, &displayID)
         guard virtualDisplay != nil else {
             throw ConnectionProblem("macOS 没有创建扩展显示器。")
         }
@@ -161,19 +173,60 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         let screens = others.map {
             InputDisplay(id: InputDisplay.identifier($0), name: "", frame: CGDisplayBounds($0))
         }
-        let key = "DisplayArrangement.\(format.size.width)x\(format.size.height).\(InputDisplay.signature(screens))"
-        return (key, screens.map(\.frame))
+        var key = "DisplayArrangement.\(format.size.width)x\(format.size.height).\(InputDisplay.signature(screens))"
+        if inkContext != nil && inkQuality.scale != .native { key += ".scale-\(inkQuality.scale.rawValue)" }
+        return (pad ? "Pad." + key : inkContext == nil ? key : "Ink." + key, screens.map(\.frame))
     }
 
-    private func arrange() {
+    // Use the same adjoining edge when this orientation has no saved layout.
+    static func rotatedInkOrigin(previous: CGRect, screens: [CGRect], newSize: CGSize? = nil) -> CGPoint? {
+        let size = newSize ?? CGSize(width: previous.height, height: previous.width)
+        for screen in screens {
+            var point = previous.origin
+            if (previous.minY == screen.maxY || previous.maxY == screen.minY),
+               previous.maxX > screen.minX, previous.minX < screen.maxX {
+                if previous.maxX == screen.maxX { point.x = screen.maxX - size.width }
+                if previous.maxY == screen.minY { point.y = screen.minY - size.height }
+            } else if (previous.minX == screen.maxX || previous.maxX == screen.minX),
+                      previous.maxY > screen.minY, previous.minY < screen.maxY {
+                if previous.maxY == screen.maxY { point.y = screen.maxY - size.height }
+                if previous.maxX == screen.minX { point.x = screen.minX - size.width }
+            } else { continue }
+            let rect = CGRect(origin: point, size: size)
+            if !screens.contains(where: { !$0.intersection(rect).isEmpty }) { return point }
+        }
+        return nil
+    }
+
+    private func arrange(previous: CGRect? = nil) {
         guard let layout = displayLayout() else { return }
-        let fallback = CGPoint(x: layout.bounds.map(\.maxX).max() ?? 0, y: 0)
+        let fallback = inkContext != nil ? CGPoint(x: (layout.bounds.map(\.minX).min() ?? 0) - inkSize.width, y: 0)
+            : CGPoint(x: layout.bounds.map(\.maxX).max() ?? 0, y: 0)
         let saved = Self.arrangementDefaults.array(forKey: layout.key) as? [Int]
-        let position = saved.flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil }
+        var position = saved.flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil }
+        if let previous, position == nil {
+            position = Self.rotatedInkOrigin(previous: previous, screens: layout.bounds, newSize: inkSize)
+        }
+        if inkContext != nil, position == nil, inkQuality.scale != .native,
+           let nativeKey = layout.key.components(separatedBy: ".scale-").first,
+           let old = Self.arrangementDefaults.array(forKey: nativeKey) as? [Int], old.count == 2 {
+            let oldFrame = CGRect(x: old[0], y: old[1], width: format.size.width / 2, height: format.size.height / 2)
+            position = Self.rotatedInkOrigin(previous: oldFrame, screens: layout.bounds, newSize: inkSize)
+        }
+        if inkContext != nil, position == nil {
+            let size = format.size
+            let otherKey = layout.key.replacingOccurrences(of: "Ink.DisplayArrangement.\(size.width)x\(size.height).",
+                with: "Ink.DisplayArrangement.\(size.height)x\(size.width).", options: .anchored)
+            if let old = Self.arrangementDefaults.array(forKey: otherKey) as? [Int], old.count == 2 {
+                let previous = CGRect(x: CGFloat(old[0]), y: CGFloat(old[1]), width: inkSize.height, height: inkSize.width)
+                position = Self.rotatedInkOrigin(previous: previous, screens: layout.bounds)
+            }
+        }
         if !placeDisplay(at: position ?? fallback), position != nil {
             _ = placeDisplay(at: fallback)
         }
         observedPosition = CGDisplayBounds(displayID).origin
+        guard arrangementObserver == nil else { return }
         arrangementObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.rememberArrangement() }
@@ -205,6 +258,10 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
 
     private func isRequestedRetinaMode(_ mode: CGDisplayMode?) -> Bool {
         guard let mode else { return false }
+        if inkContext != nil {
+            return mode.width == Int(inkSize.width) && mode.height == Int(inkSize.height)
+                && mode.pixelWidth == mode.width * 2 && mode.pixelHeight == mode.height * 2
+        }
         let size = format.size
         return mode.pixelWidth == size.width && mode.pixelHeight == size.height
             && mode.width * 2 == size.width && mode.height * 2 == size.height
@@ -221,6 +278,56 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         return isRequestedRetinaMode(CGDisplayCopyDisplayMode(displayID))
     }
 
+    @discardableResult
+    func applyInk(_ quality: InkQuality) -> Bool {
+        guard inkContext != nil, !stopped else { return false }
+        let old = inkQuality
+        let resized = old.scale != quality.scale && stream != nil
+        let previous = resized ? CGDisplayBounds(displayID) : .zero
+        if resized { rememberArrangement() }
+        inkQuality = quality
+        if resized {
+            guard selectNativeMode() else {
+                inkQuality = old
+                _ = selectNativeMode()
+                return false
+            }
+            arrange(previous: previous)
+        }
+        if old.fps != quality.fps, let settings = inkStreamSettings {
+            settings.minimumFrameInterval = CMTime(value: 1, timescale: quality.fps)
+            stream?.updateConfiguration(settings) { [weak self] error in
+                guard error != nil else { return }
+                DispatchQueue.main.async { self?.onInkWarning?("采集速度未能调整，已保留当前画质。") }
+            }
+        }
+        refinementTimer?.invalidate()
+        refinementTimer = nil
+        inkStill = false
+        if latestImage != nil {
+            pendingTimestamp = CMClockGetTime(CMClockGetHostTimeClock())
+            submitPendingFrame()
+            scheduleInkRefinement()
+        }
+        return true
+    }
+
+    private func scheduleInkRefinement() {
+        guard inkQuality.refine else { return }
+        let deadline = Date().addingTimeInterval(0.38)
+        if let timer = refinementTimer { timer.fireDate = deadline; return }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.refinementTimer = nil
+            guard !self.stopped, self.latestImage != nil, !self.videoOutputPaused else { return }
+            self.inkStill = true
+            self.pendingTimestamp = CMClockGetTime(CMClockGetHostTimeClock())
+            self.submitPendingFrame()
+        }
+        refinementTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func startCapture(display: SCDisplay) {
         guard CGDisplayIsActive(displayID) != 0, CGDisplayIsInMirrorSet(displayID) == 0 else {
             onError?("新显示器没有进入扩展模式。")
@@ -235,8 +342,12 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         }
         // The virtual mode already paces display updates at 60 Hz. A shorter
         // capture interval avoids dropping a refresh that arrives just early.
-        settings.minimumFrameInterval = CMTime(value: 1, timescale: VideoSize.fps * 2)
+        settings.minimumFrameInterval = CMTime(value: 1, timescale: pad ? 30 : inkContext == nil ? VideoSize.fps * 2 : inkQuality.fps)
         settings.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if inkContext != nil {
+            settings.scalesToFit = true
+            inkStreamSettings = settings
+        }
         settings.queueDepth = 4
         settings.showsCursor = showsCursor
         let stream = SCStream(filter: filter, configuration: settings, delegate: self)
@@ -255,7 +366,7 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
                 } else if self.format.highDPI && !self.isRequestedRetinaMode(CGDisplayCopyDisplayMode(self.displayID)) {
                     self.onError?("扩展桌面恢复了低分辨率模式。")
                 } else {
-                    self.startFollowingWhitePoint()
+                    if self.inkContext == nil { self.startFollowingWhitePoint() }
                     self.onDisplay?(self.displayID)
                 }
             }
@@ -370,6 +481,10 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     func offer(_ image: CVPixelBuffer, at timestamp: CMTime) {
         guard !stopped, !videoOutputPaused, slideFraction == 0,
               !lastTimestamp.isValid || timestamp > lastTimestamp else { return }
+        if inkContext != nil {
+            inkStill = false
+            scheduleInkRefinement()
+        }
         if refinesStillFrames {
             if lastTimestamp.isValid, (timestamp - lastTimestamp).seconds < 0.08 {
                 refinementsRemaining = 2
@@ -408,14 +523,35 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         outstandingFrames += 1
         let sync = forceKeyframe
         forceKeyframe = false
-        encodeQueue.async { [weak self, encoder, whitePointRenderer, whitePointGains] in
+        encodeQueue.async { [weak self, encoder, inkContext, inkQuality, inkStill, whitePointRenderer, whitePointGains] in
             let prepared = whitePointRenderer?.render(image, gains: whitePointGains) ?? image
-            encoder.encode(prepared, at: timestamp, forceKeyframe: sync) { [weak self] result in
+            let complete: (Result<Data?, Error>) -> Void = { [weak self] result in
                 guard let self, !self.stopped else { return }
                 self.encodingFrames -= 1
                 self.readyFrames[frame] = result
                 self.sendEncodedFrames()
                 self.submitPendingFrame()
+            }
+            if let encoder {
+                encoder.encode(prepared, at: timestamp, forceKeyframe: sync, completion: complete)
+            } else if let inkContext {
+                // One independent image per update. No second hardware video session.
+                // The BOOX receiver always draws a portrait raster. Rotate the entire
+                // landscape desktop (including its cursor) before JPEG encoding.
+                let source = CIImage(cvPixelBuffer: prepared)
+                let panel = source.extent.width > source.extent.height ? source.oriented(.right) : source
+                let filtered = inkQuality.render(panel)
+                if filtered == nil && frame == 0 {
+                    DispatchQueue.main.async { self?.onInkWarning?("无法载入滤镜，当前显示原图。") }
+                }
+                let adjusted = filtered ?? panel
+                let data = inkContext.jpegRepresentation(of: adjusted,
+                    colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: inkQuality.jpegQuality(still: inkStill)])
+                DispatchQueue.main.async {
+                    if let data { complete(.success(data)) }
+                    else { complete(.failure(ConnectionProblem("文石画面编码失败。"))) }
+                }
             }
         }
     }

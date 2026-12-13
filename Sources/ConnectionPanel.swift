@@ -7,9 +7,6 @@ private extension NearbyReceiver {
     var endpointLabel: String { "\(name) · \(mode.label) · \(address):\(port.rawValue)" }
 }
 
-private extension LinkMode {
-    var label: String { self == .thunderbolt ? "雷雳直连" : "局域网" }
-}
 
 private extension ConnectionUse {
     var title: String {
@@ -200,7 +197,7 @@ struct ConnectionPanel: View {
         Group {
             SelectionField(title: "接收端", value: deviceLabel, icon: "laptopcomputer",
                            locked: locked, connected: app.connected) {
-                ForEach(app.nearbyChoices, id: \.endpointLabel) { device in
+                ForEach(app.selectableDevices, id: \.endpointLabel) { device in
                     Button(device.endpointLabel) {
                         app.chooseReceiver(device)
                     }
@@ -211,6 +208,23 @@ struct ConnectionPanel: View {
                     Divider()
                     Button("使用备用直连码…") { app.chooseReceiver(nil, direct: true) }
                 }
+            }
+            if !app.useDirectCode, !app.enteringDigits, let device = app.selectedReceiver, device.wiredID != nil {
+                let routes = device.routes(in: app.nearbyChoices)
+                HStack(spacing: 0) {
+                    Text("连接方式").frame(width: 88, alignment: .leading)
+                    Picker("连接方式", selection: Binding(get: { app.linkPreference }, set: app.selectLink)) {
+                        ForEach([LinkMode.automatic] + LinkMode.priority, id: \.self) { link in
+                            Text(link.label).tag(link)
+                                .disabled(link != .automatic && !routes.contains { $0.mode == link })
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(locked && !app.connected)
+                }
+                .font(.system(size: 16, weight: .medium))
+                .padding(.top, 13)
             }
             if app.enteringDigits || (app.useDirectCode && !locked) {
                 VStack(spacing: 20) {
@@ -233,10 +247,10 @@ struct ConnectionPanel: View {
                     modeRow(.display)
                     modeRow(.combined)
                 }
-                .padding(.top, 22)
+                .padding(.top, 8)
                 .frame(maxHeight: .infinity)
             }
-            Text(app.status)
+            Text(app.linkNotice ?? app.status)
                 .font(.system(size: 14))
                 .lineLimit(2)
                 .foregroundColor(.secondary)
@@ -248,7 +262,7 @@ struct ConnectionPanel: View {
 
     private func hint(_ use: ConnectionUse) -> String {
         if !app.supports(use), app.selectedReceiver?.mode == .localNetwork || app.useDirectCode {
-            return "需要雷雳直连"
+            return "需要已配对的 Wi-Fi 或有线直连"
         }
         if !app.supports(use), app.selectedReceiver != nil { return "请更新接收端" }
         let active = app.connected && use == mode
@@ -296,7 +310,7 @@ struct ConnectionPanel: View {
                     .accessibilityHidden(true)
             }
             .foregroundColor(.primary)
-            .frame(maxWidth: .infinity, minHeight: 84, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 78, maxHeight: .infinity)
             .overlay(Color.primary.opacity(0.11).frame(height: 1), alignment: .bottom)
             .contentShape(Rectangle())
             .opacity(disabled && !selected ? 0.72 : 1)
@@ -328,7 +342,7 @@ struct ConnectionPanel: View {
                 let title = app.selectedReceiver.map { "连接" + $0.name } ?? "连接扩展屏"
                 Button(title, action: app.connect)
                     .buttonStyle(ActionStyle(primary: true))
-                    .disabled(app.useDirectCode ? app.input.isEmpty : app.selectedReceiver == nil)
+                    .disabled(app.useDirectCode ? app.input.isEmpty : app.selectedReceiver == nil || app.missingRoute)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -337,12 +351,15 @@ struct ConnectionPanel: View {
     private var receiverOptions: some View {
         Group {
             SelectionField(title: "连接方式", value: app.selectedLink.label,
-                           icon: app.selectedLink == .thunderbolt ? "bolt.fill" : "wifi",
+                           icon: app.selectedLink == .thunderbolt ? "bolt.fill" : app.selectedLink == .usb ? "cable.connector" : app.selectedLink == .automatic ? "arrow.triangle.swap" : "wifi",
                            locked: locked, connected: app.connected) {
+                Button("自动选择") { app.changeLink(.automatic) }
+                Button("USB-C 直连") { app.changeLink(.usb) }
+                Button("Wi-Fi（已配对）") { app.changeLink(.wifi) }
                 Button("雷雳直连") { app.changeLink(.thunderbolt) }
                 Button("局域网") { app.changeLink(.localNetwork) }
             }
-            if app.localChoices.count > 1, !locked {
+            if app.selectedLink != .automatic, app.localChoices.count > 1, !locked {
                 Picker("接收地址", selection: Binding(
                     get: { app.localChoices.firstIndex(where: { $0 == app.selectedAddress }) ?? 0 },
                     set: { if app.localChoices.indices.contains($0) { app.selectedAddress = app.localChoices[$0] } }

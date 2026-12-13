@@ -3,6 +3,8 @@ import AVFoundation
 import CoreGraphics
 import Network
 import SwiftUI
+import ServiceManagement
+import Carbon.HIToolbox
 
 @main
 enum MacExtend {
@@ -24,8 +26,32 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     #else
     @Published private(set) var isReceiver = false
     #endif
-    @Published private(set) var selectedLink: LinkMode = LocalAddress.available(for: .thunderbolt).isEmpty
-        ? .localNetwork : .thunderbolt
+    @Published private(set) var selectedLink: LinkMode = UserDefaults.standard.string(forKey: "ReceiverLink").flatMap(LinkMode.init(rawValue:)) ?? .automatic
+    @Published private(set) var linkPreference = LinkMode.automatic
+    private var linkClock: Timer?
+    private var discovered: Set<NWBrowser.Result> = []
+    @Published private var reconnectTarget: NearbyReceiver?
+    private var failedRoutes = Set<LinkMode>()
+    private var switching = false
+    private var reconnectAttempts = 0
+    private var nextAttempt = Date.distantPast
+    private var explicitDisconnect = false
+    private var closing = false
+    private var trustedIDs = Set<UUID>()
+    private var offers = CableOffers()
+    private var launchInBackground = false
+    private var standbyEnabled = false
+    private var loginItem: NSMenuItem?
+    private var cableOfferID: UUID?
+    private var receiverControlsHidden = false
+    var selectableDevices: [NearbyReceiver] {
+        var seen = Set<UUID>()
+        return nearbyChoices.filter { item in
+            guard let id = item.wiredID else { return true }
+            return seen.insert(id).inserted
+        }
+    }
+
     @Published var selectedAddress: LocalAddress?
     @Published private(set) var selectedReceiver: NearbyReceiver?
     @Published private(set) var useDirectCode = false
@@ -48,6 +74,42 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         return selectedReceiver.supportsSharedInput
     }
 
+    private var pad: PadHost?
+    @objc private func togglePad(_ item: NSMenuItem) {
+        if let pad { pad.stop(); return }
+        guard !isReceiver else { show("请先切到主机模式。"); return }
+        let pad = PadHost()
+        self.pad = pad
+        item.title = "断开 iPad 扩展屏"
+        pad.status = { [weak self, weak item] message, ended in
+            if ended {
+                self?.pad = nil
+                item?.title = "连接 iPad 扩展屏（Wi-Fi）"
+            }
+            self?.show(message)
+        }
+        pad.start(in: window)
+    }
+
+    private var ink: InkSession?
+    private let inkSettings = InkPreferences()
+    private lazy var inkPanel: NSPanel = {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .utilityWindow],
+                            backing: .buffered, defer: false)
+        panel.title = "文石画质"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        let view = NSHostingView(rootView: InkPanel(settings: inkSettings))
+        panel.contentView = view
+        panel.setContentSize(view.fittingSize)
+        panel.center()
+        return panel
+    }()
+
+    @objc private func showInkPanel() {
+        inkPanel.makeKeyAndOrderFront(nil)
+    }
+
     private var hostedDisplayID: CGDirectDisplayID?
     private var sharedInputWindow: SharedInputWindow?
     var hasControlSpace: Bool { sharedInputWindow?.usesDedicatedSpace == true }
@@ -57,7 +119,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var localChoices: [LocalAddress] = []
     @Published private(set) var nearbyChoices: [NearbyReceiver] = []
     private var browser: NWBrowser?
-    private var offeredWiredReceivers = Set<UUID>()
     @Published private(set) var enteringDigits = false
     @Published private(set) var backupCode: String?
     @Published private(set) var host: HostSession?
@@ -72,13 +133,60 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     private var pointerImage: (PointerImage, CGImage)?
     private var pointerPosition: PointerPosition?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        launchInBackground = event?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil
+            || event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == keyAELaunchedAsLogInItem
+            || UserDefaults.standard.bool(forKey: "MacExtendStandby")
+    }
+
+    @available(macOS 13, *)
+    private func refreshLoginItem() {
+        let status = SMAppService.mainApp.status
+        standbyEnabled = status == .enabled
+        loginItem?.state = standbyEnabled ? .on : .off
+        if status == .requiresApproval { show("请在系统设置的「登录项」中允许 Mac 扩展屏。") }
+    }
+
+    @available(macOS 13, *)
+    @objc private func toggleLogin() {
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled: try service.unregister()
+            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+            default: try service.register()
+            }
+            refreshLoginItem()
+        } catch { show("登录项设置失败：" + error.localizedDescription) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenus()
+        if #available(macOS 13, *) {
+            refreshLoginItem()
+            if UserDefaults.standard.bool(forKey: "MacExtendRegisterOnNextLaunch") {
+                UserDefaults.standard.removeObject(forKey: "MacExtendRegisterOnNextLaunch")
+                let service = SMAppService.mainApp
+                if service.status == .notRegistered || service.status == .notFound {
+                    do { try service.register() }
+                    catch { show("登录项设置失败：" + error.localizedDescription) }
+                    refreshLoginItem()
+                }
+                UserDefaults.standard.set(SMAppService.mainApp.status.rawValue, forKey: "MacExtendLastLoginStatus")
+            }
+        }
+        if let saved = UserDefaults.standard.object(forKey: "MacExtendReceiverRole") as? Bool {
+            isReceiver = saved
+        }
+        receiverControlsHidden = launchInBackground && isReceiver
         buildWindow()
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        if launchSession == nil, isReceiver, selectedLink == .thunderbolt,
+        if !launchInBackground {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if launchSession == nil, isReceiver, (selectedLink.supportsTrustedInput || selectedLink == .automatic),
            WiredTrust.read(WiredTrust.receiverAccount) != nil {
             toggleReceiver()
         }
@@ -104,11 +212,19 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if #available(macOS 13, *) { refreshLoginItem() }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        host == nil && receiver == nil
+        !standbyEnabled && host == nil && receiver == nil && pad == nil && ink == nil
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        closing = true
+        linkClock?.invalidate()
+        pad?.stop()
+        ink?.stop()
         browser?.cancel()
         host?.stop()
         receiver?.stop()
@@ -130,7 +246,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if viewer == nil { window.makeKeyAndOrderFront(nil) }
+        if viewer == nil { receiverControlsHidden = false; window.makeKeyAndOrderFront(nil) }
         return true
     }
 
@@ -139,8 +255,9 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func selectRole(receiver: Bool) {
-        guard host == nil, self.receiver == nil, receiver != isReceiver else { return }
+        guard pad == nil, ink == nil, host == nil, self.receiver == nil, receiver != isReceiver else { return }
         isReceiver = receiver
+        UserDefaults.standard.set(receiver, forKey: "MacExtendReceiverRole")
         useDirectCode = false
         input = ""
         changeRole()
@@ -148,6 +265,8 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func changeRole() {
         if isReceiver {
+            linkClock?.invalidate()
+            reconnectTarget = nil
             browser?.cancel()
             browser = nil
             changeLink(selectedLink)
@@ -171,7 +290,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     func chooseReceiver(_ device: NearbyReceiver?, direct: Bool = false) {
         guard host == nil else { return }
         useDirectCode = direct
-        selectedReceiver = device
+        reconnectTarget = nil
+        failedRoutes.removeAll()
+        linkPreference = preference(for: device)
+        cableOfferID = nil
+        selectedReceiver = device?.preferred(in: nearbyChoices, policy: linkPreference) ?? device
         input = ""
         show("")
     }
@@ -198,27 +321,130 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             self.updateNearbyDevices(results)
         }
         browser.start(queue: .main)
+        linkClock = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, !self.isReceiver else { return }
+            self.updateNearbyDevices(self.discovered)
+        }
+    }
+
+    private func preference(for receiver: NearbyReceiver?) -> LinkMode {
+        guard let id = receiver?.wiredID,
+              let raw = UserDefaults.standard.string(forKey: "HostLink." + id.uuidString),
+              let policy = LinkMode(rawValue: raw), policy != .localNetwork else { return .automatic }
+        return policy
+    }
+
+    var missingRoute: Bool {
+        guard !useDirectCode, let selectedReceiver, selectedReceiver.wiredID != nil else { return false }
+        return selectedReceiver.preferred(in: nearbyChoices, policy: linkPreference) == nil
+    }
+
+    var linkNotice: String? {
+        if host == nil && reconnectTarget != nil { return "正在重新连接同一台 Mac…" }
+        if host == nil && missingRoute { return linkPreference.label + "暂不可用，请检查连接或选择自动。" }
+        return nil
+    }
+
+    func selectLink(_ policy: LinkMode) {
+        guard let current = selectedReceiver, let id = current.wiredID,
+              let target = current.preferred(in: nearbyChoices, policy: policy) else { return }
+        reconnectTarget = nil
+        linkPreference = policy
+        UserDefaults.standard.set(policy.rawValue, forKey: "HostLink." + id.uuidString)
+        failedRoutes.removeAll()
+        reconnectAttempts = 0
+        if connected && current != target { switchTo(target) }
+        else if host == nil { selectedReceiver = target; show("") }
+    }
+
+    private func switchTo(_ target: NearbyReceiver) {
+        guard let host, let id = target.wiredID, selectedReceiver?.wiredID == id,
+              WiredTrust.read(id.uuidString) != nil else { return }
+        switching = true
+        reconnectTarget = target
+        host.stop("正在切换到" + target.mode.label + "…")
     }
 
     private func updateNearbyDevices(_ results: Set<NWBrowser.Result>) {
-        nearbyChoices = results.compactMap(NearbyReceiver.init(result:)).filter {
-            (try? localAddress(for: $0.address, mode: $0.mode)) != nil
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        offeredWiredReceivers.formIntersection(nearbyChoices.compactMap(\.wiredID))
-        guard !isReceiver, host == nil, !useDirectCode else { return }
-        if !nearbyChoices.contains(where: { $0 == selectedReceiver }) {
-            selectedReceiver = nearbyChoices.first
+        guard !closing else { return }
+        discovered = results
+        let devices = results.compactMap(NearbyReceiver.init(result:))
+        var available = [LinkMode: [LocalAddress]]()
+        for mode in Set(devices.map(\.mode)).union([.usb, .thunderbolt]) { available[mode] = LocalAddress.available(for: mode) }
+        let choices = devices.filter { item in
+            available[item.mode]?.contains { $0.ip != item.address && $0.sharesSubnet(with: item.address) } == true
+        }.sorted { $0.mode.preferenceRank == $1.mode.preferenceRank
+            ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            : $0.mode.preferenceRank < $1.mode.preferenceRank }
+        if nearbyChoices != choices {
+            nearbyChoices = choices
+            trustedIDs = Set(choices.compactMap(\.wiredID).filter { WiredTrust.read($0.uuidString) != nil })
         }
-        guard launchSession == nil else { return }
-        let trusted = nearbyChoices.filter { candidate in
-            guard let id = candidate.wiredID, !offeredWiredReceivers.contains(id) else { return false }
-            return WiredTrust.read(id.uuidString) != nil
+        guard !isReceiver, !useDirectCode, launchSession == nil else { return }
+        let active = Set(available.compactMap { $0.value.isEmpty ? nil : $0.key })
+        let offer = offers.update(active: active, candidates: choices.filter {
+            let policy = preference(for: $0)
+            return policy == .automatic || policy == $0.mode
+        }, trusted: trustedIDs, busy: host != nil || reconnectTarget != nil)
+        if let host {
+            guard connected, let current = selectedReceiver, let id = current.wiredID,
+                  trustedIDs.contains(id), linkPreference == .automatic else { return }
+            let routes = current.routes(in: choices)
+            failedRoutes.formIntersection(routes.map(\.mode))
+            if let best = current.preferred(in: choices, policy: .automatic, excluding: failedRoutes),
+               best.mode.preferenceRank < current.mode.preferenceRank {
+                switchTo(best)
+            } else if current.mode.isCable && available[current.mode]?.isEmpty == true {
+                host.stop("有线连接已断开。")
+            }
+            return
         }
-        guard trusted.count == 1, let candidate = trusted.first,
-              let id = candidate.wiredID else { return }
-        offeredWiredReceivers.insert(id)
-        selectedReceiver = candidate
-        connect()
+        if let target = reconnectTarget {
+            guard Date() >= nextAttempt else { return }
+            let routes = target.routes(in: choices)
+            failedRoutes.formIntersection(routes.map(\.mode))
+            guard let next = target.preferred(in: choices, policy: linkPreference, excluding: failedRoutes),
+                  let id = next.wiredID, trustedIDs.contains(id) else {
+                if reconnectAttempts >= 4 { reconnectTarget = nil; return }
+                if !routes.isEmpty { failedRoutes.removeAll() }
+                reconnectAttempts += 1
+                nextAttempt = Date().addingTimeInterval(1.5)
+                return
+            }
+            reconnectTarget = nil
+            selectedReceiver = next
+            connect()
+            return
+        }
+        let target = selectedReceiver.flatMap { $0.routes(in: choices).first } ?? choices.first
+        let policy = preference(for: target)
+        if policy != linkPreference { linkPreference = policy }
+        let selected = target?.preferred(in: choices, policy: policy) ?? target
+        if selected != selectedReceiver { selectedReceiver = selected }
+        if let offer {
+            linkPreference = preference(for: offer)
+            selectedReceiver = offer
+            cableOfferID = offer.wiredID
+            failedRoutes.removeAll()
+            reconnectAttempts = 0
+            show("检测到" + offer.mode.label + "，点击连接即可使用，接收端无需操作。")
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.unhide(nil)
+            if window.screen == nil { window.center() }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else if let id = cableOfferID {
+            let notice: String
+            if let cable = choices.first(where: { $0.mode.isCable && $0.wiredID == id }) {
+                notice = "检测到" + cable.mode.label + "，点击连接即可使用，接收端无需操作。"
+            } else if active.contains(where: { $0.isCable }) {
+                notice = "已检测到数据线，正在等待接收端…"
+            } else {
+                cableOfferID = nil
+                notice = "有线连接已拔出。"
+            }
+            if notice != status { show(notice) }
+        }
     }
 
     private func localAddress(for address: IPv4Address, mode: LinkMode) throws -> LocalAddress {
@@ -239,6 +465,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         guard host == nil else { return }
+        reconnectTarget = nil
         do {
             let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             let connectionUse = selectedConnectionUse
@@ -248,15 +475,20 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                     throw ConnectionProblem("还没有找到接收端。请在另一台 Mac 点「开始接收」。")
                 }
                 if connectionUse.sharesInput {
-                    guard target.mode == .thunderbolt, target.supportsSharedInput else {
-                        throw ConnectionProblem("扩展屏＋键鼠需要雷雳连接，两台 Mac 都要使用支持键鼠的版本。")
+                    guard target.mode.supportsTrustedInput, target.supportsSharedInput else {
+                        throw ConnectionProblem("扩展屏＋键鼠需要已配对的 Wi-Fi、USB-C 或雷雳连接，两台 Mac 都要使用支持键鼠的版本。")
                     }
                 }
-                session = HostSession(nearby: target, local: try localAddress(for: target.address, mode: target.mode),
+                guard target.wiredID == nil || linkPreference == .automatic || linkPreference == target.mode else {
+                    throw ConnectionProblem("所选连接方式暂不可用，请接线或选择自动。")
+                }
+                explicitDisconnect = false
+                cableOfferID = nil
+                session = try HostSession(nearby: target, local: try localAddress(for: target.address, mode: target.mode),
                                       connectionUse: connectionUse)
             } else {
                 guard !connectionUse.sharesInput else {
-                    throw ConnectionProblem("扩展屏＋键鼠需要从列表选择已通过雷雳发现的接收端。")
+                    throw ConnectionProblem("扩展屏＋键鼠需要从列表选择通过 Wi-Fi 配对或雷雳连接的接收端。")
                 }
                 let code = try PairingCode(text: text)
                 session = HostSession(code: code, local: try localAddress(for: code.address, mode: code.mode))
@@ -296,6 +528,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             session.onVideo = { [weak self, weak session] size in
                 let available = session?.canShareInput == true
                 self?.connected = true
+                self?.reconnectAttempts = 0
+                if let id = self?.selectedReceiver?.wiredID, WiredTrust.read(id.uuidString) != nil {
+                    self?.trustedIDs.insert(id)
+                }
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)
                 } else {
@@ -305,6 +541,20 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             session.onStop = { [weak self] reason in
                 guard let self else { return }
+                let wasConnected = self.connected
+                let requestedSwitch = self.switching
+                self.switching = false
+                if !self.closing, !self.explicitDisconnect, !self.useDirectCode,
+                   let current = self.selectedReceiver, let id = current.wiredID,
+                   self.trustedIDs.contains(id), self.reconnectAttempts < 4,
+                   requestedSwitch || (self.linkPreference == .automatic && (wasConnected || self.reconnectAttempts > 0 || current.mode.isCable)) {
+                    if !requestedSwitch {
+                        self.failedRoutes.insert(current.mode)
+                        self.reconnectTarget = current
+                    }
+                    self.reconnectAttempts += 1
+                    self.nextAttempt = Date().addingTimeInterval(0.35)
+                }
                 self.host = nil
                 self.hostedDisplayID = nil
                 self.sharedInputRequested = false
@@ -313,7 +563,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 self.connected = false
                 self.enteringDigits = false
                 self.input = ""
-                if !self.useDirectCode, !self.nearbyChoices.contains(where: { $0 == self.selectedReceiver }) {
+                if self.reconnectTarget == nil, !self.useDirectCode, !self.nearbyChoices.contains(where: { $0 == self.selectedReceiver }) {
                     self.selectedReceiver = self.nearbyChoices.first
                 }
                 self.show(reason)
@@ -476,6 +726,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func disconnect() {
+        explicitDisconnect = true
+        reconnectTarget = nil
+        failedRoutes.removeAll()
+        reconnectAttempts = 0
+
         host?.stop(connected ? "已断开连接。" : "已取消连接。")
     }
 
@@ -485,11 +740,16 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         changeLink(selectedLink)
-        guard let address = selectedAddress else {
-            show(selectedLink == .thunderbolt
+        let address = selectedAddress
+        guard address != nil || selectedLink == .automatic else {
+            show(selectedLink == .usb ? "未检测到 USB-C 网卡，请使用支持数据传输的线缆直连两台 Mac。" : selectedLink == .thunderbolt
                 ? "等待雷雳网桥取得 IPv4 地址。可在「系统设置 → 网络 → 雷雳网桥」查看。"
                 : "还没有可用的局域网 IPv4 地址。")
             launchSession?.publishState("network-unavailable")
+            return
+        }
+        if selectedLink == .wifi && WiredTrust.read(WiredTrust.receiverAccount) == nil {
+            show("请先用 USB-C 或雷雳线完成一次配对，再选择 Wi-Fi。")
             return
         }
         let screen = receivingScreen()
@@ -514,6 +774,20 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         receiver = session
         show("正在生成连接码…")
         session.onCode = { [weak self] code in
+            guard let link = self?.selectedLink else { return }
+            UserDefaults.standard.set(link.rawValue, forKey: "ReceiverLink")
+            if link == .automatic || link == .usb {
+                self?.backupCode = nil
+                self?.show(link == .automatic ? "自动接收 · 雷雳优先，其次 USB-C、Wi-Fi。" : "等待 USB-C 主机…")
+                self?.launchSession?.publishState("waiting")
+                return
+            }
+            if code.mode == .wifi {
+                self?.backupCode = nil
+                self?.show("等待同一 Wi-Fi 下已配对的主机…")
+                self?.launchSession?.publishState("waiting")
+                return
+            }
             self?.backupCode = code.text
             self?.show("在主机上选择这台 Mac。接到画面后会自动全屏，按 Esc 退出。")
             if let launchSession = self?.launchSession {
@@ -676,7 +950,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             pointerImage = nil
         }
         let finished = { [weak self] in
-            if let self, restoreControls, self.viewer == nil {
+            if let self, restoreControls, self.viewer == nil, !self.receiverControlsHidden, !self.closing {
                 self.window.makeKeyAndOrderFront(nil)
             }
             completion()
@@ -688,17 +962,64 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     @objc private func forgetWiredPairing() {
         if WiredTrust.forget() {
-            show("已忘记本机的雷雳配对。下次连接需要验证 6 位数字。")
+            trustedIDs.removeAll()
+            reconnectTarget = nil
+            cableOfferID = nil
+            show("已忘记本机的有线配对。下次连接需要验证 6 位数字。")
         } else {
-            show("无法清除本机钥匙串中的雷雳配对。")
+            show("无法清除本机钥匙串中的有线配对。")
         }
+    }
+
+    @objc private func toggleInk(_ item: NSMenuItem) {
+        if let ink { ink.stop(); return }
+        guard !isReceiver else { show("请先切换到主机。"); return }
+        let alert = NSAlert()
+        alert.messageText = "连接文石 Tab 10C Pro？"
+        alert.informativeText = "请先安装文石接收端并结束 USB 文件传输。切换到配件模式后，独立桌面将通过 USB 发往文石。断开后拔插线缆即可恢复文件传输。"
+        let rotationKey = "Ink.Clockwise"
+        let rotation = NSButton(checkboxWithTitle: "横屏 · 画面顺时针旋转 90°", target: nil, action: nil)
+        rotation.state = (UserDefaults.standard.object(forKey: rotationKey) as? Bool ?? true) ? .on : .off
+        rotation.sizeToFit()
+        alert.accessoryView = rotation
+        alert.addButton(withTitle: "连接文石")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let clockwise = rotation.state == .on
+        UserDefaults.standard.set(clockwise, forKey: rotationKey)
+        inkSettings.landscape = clockwise
+        let session = InkSession(clockwise: clockwise, settings: inkSettings)
+        ink = session
+        item.title = "断开文石扩展屏"
+        session.onState = { [weak self, weak item] message, ended in
+            if ended {
+                self?.ink = nil
+                item?.title = "连接文石扩展屏（USB）"
+            }
+            self?.show(message)
+        }
+        session.start()
     }
 
     private func installMenus() {
         let menu = NSMenu()
         let program = NSMenuItem()
         let programMenu = NSMenu(title: "Mac 扩展屏")
-        let forget = programMenu.addItem(withTitle: "忘记雷雳配对", action: #selector(forgetWiredPairing), keyEquivalent: "")
+        let padItem = programMenu.addItem(withTitle: "连接 iPad 扩展屏（Wi-Fi）",
+                                          action: #selector(togglePad(_:)), keyEquivalent: "")
+        padItem.target = self
+        let inkItem = programMenu.addItem(withTitle: "连接文石扩展屏（USB）",
+                                          action: #selector(toggleInk(_:)), keyEquivalent: "")
+        inkItem.target = self
+        let quality = programMenu.addItem(withTitle: "文石画质…", action: #selector(showInkPanel), keyEquivalent: ",")
+        quality.target = self
+        programMenu.addItem(.separator())
+        if #available(macOS 13, *) {
+            let item = programMenu.addItem(withTitle: "登录后在后台待命", action: #selector(toggleLogin), keyEquivalent: "")
+            item.target = self
+            loginItem = item
+        }
+        let forget = programMenu.addItem(withTitle: "忘记有线配对", action: #selector(forgetWiredPairing), keyEquivalent: "")
         forget.target = self
         let revoke = programMenu.addItem(withTitle: "结束主机键鼠控制", action: #selector(revokeSharedInput),
                                          keyEquivalent: "")

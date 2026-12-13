@@ -41,6 +41,8 @@ NSObject *CreateExtensionDisplay(
     unsigned int width,
     unsigned int height,
     BOOL highDPI,
+    BOOL ink,
+    BOOL pad,
     CGDirectDisplayID *displayID
 ) {
     *displayID = kCGNullDirectDisplay;
@@ -53,13 +55,13 @@ NSObject *CreateExtensionDisplay(
     }
 
     CGVirtualDisplayDescriptor *descriptor = [[descriptorClass alloc] init];
-    descriptor.name = @"Mac 扩展屏";
+    descriptor.name = pad ? @"iPad" : ink ? @"BOOX USB" : @"Mac 扩展屏";
     descriptor.queue = dispatch_get_main_queue();
     descriptor.redPrimary = CGPointMake(0.64, 0.33);
     descriptor.greenPrimary = CGPointMake(0.30, 0.60);
     descriptor.bluePrimary = CGPointMake(0.15, 0.06);
     descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
-    double pixelsPerInch = highDPI ? 220.0 : 110.0;
+    double pixelsPerInch = pad ? 264.0 : highDPI ? 220.0 : 110.0;
     descriptor.sizeInMillimeters = CGSizeMake(width * 25.4 / pixelsPerInch, height * 25.4 / pixelsPerInch);
     descriptor.maxPixelsWide = width;
     descriptor.maxPixelsHigh = height;
@@ -71,6 +73,13 @@ NSObject *CreateExtensionDisplay(
     serialNumber = 1009;
 #endif
     if (highDPI) ++serialNumber;
+    if (pad) {
+        descriptor.productID = 4;
+        serialNumber += 200;
+    } else if (ink) {
+        descriptor.productID = 3;
+        serialNumber += 100;
+    }
     if ([descriptor respondsToSelector:@selector(setSerialNum:)]) {
         descriptor.serialNum = serialNumber;
     }
@@ -88,7 +97,16 @@ NSObject *CreateExtensionDisplay(
     if (!display || !settings || !mode) {
         return nil;
     }
-    settings.modes = @[mode];
+    NSMutableArray *modes = [NSMutableArray arrayWithObject:mode];
+    if (ink) {
+        for (NSNumber *edge in @[@1100, @992]) {
+            unsigned int w = edge.unsignedIntValue, h = w * 3 / 4;
+            id scaled = [[modeClass alloc] initWithWidth:width > height ? w : h
+                                                 height:width > height ? h : w refreshRate:60.0];
+            if (scaled) [modes addObject:scaled];
+        }
+    }
+    settings.modes = modes;
     if (![display applySettings:settings]) {
         return nil;
     }

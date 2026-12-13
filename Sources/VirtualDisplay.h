@@ -7,6 +7,8 @@ NSObject * _Nullable CreateExtensionDisplay(
     unsigned int width,
     unsigned int height,
     BOOL highDPI,
+    BOOL ink,
+    BOOL pad,
     CGDirectDisplayID *displayID
 ) NS_RETURNS_RETAINED;
 

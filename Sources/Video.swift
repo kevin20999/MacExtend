@@ -107,12 +107,13 @@ struct StreamFormat {
     }
 }
 
+#if os(macOS)
 final class VideoEncoder {
     static let frameTag: UInt8 = 2
     private var session: VTCompressionSession?
     private let codec: VideoCodec
 
-    init(format: StreamFormat, wired: Bool = false) throws {
+    init(format: StreamFormat, wired: Bool = false, fps: Int32 = VideoSize.fps) throws {
         let size = format.size
         self.codec = format.codec
         let specification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
@@ -132,9 +133,9 @@ final class VideoEncoder {
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
             kVTCompressionPropertyKey_ProfileLevel as String: codec.profile,
-            kVTCompressionPropertyKey_ExpectedFrameRate as String: VideoSize.fps,
+            kVTCompressionPropertyKey_ExpectedFrameRate as String: fps,
             kVTCompressionPropertyKey_AverageBitRate as String: bitrate,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: VideoSize.fps * keyFrameSeconds,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: fps * keyFrameSeconds,
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration as String: keyFrameSeconds,
         ]
         let settingsStatus = VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary)
@@ -224,6 +225,8 @@ final class VideoEncoder {
         return packet
     }
 }
+
+#endif
 
 final class VideoSampleBuilder {
     private let codec: VideoCodec

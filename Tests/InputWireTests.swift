@@ -4,6 +4,26 @@ import Network
 // Test only the loopback interface. No input events are posted to macOS.
 @main final class InputWireTest {
     static func main() throws {
+        let saved = Data(repeating: 7, count: 32)
+        let wireless = LinkMode.wifi.pairedSecret(saved)!
+        precondition(wireless.count == 32 && wireless != saved)
+        precondition(LinkMode.thunderbolt.pairedSecret(saved) == saved)
+        precondition(LinkMode.localNetwork.pairedSecret(saved) == nil)
+        precondition(LinkMode.wifi.pairedSecret(nil) == nil)
+        precondition(LinkMode.wifi.pairedSecret(Data()) == nil)
+        let code = PairingCode(mode: .wifi, address: .loopback, port: 1234, secret: saved.prefix(16))
+        precondition((try? PairingCode(text: code.text)) == nil)
+        func session(_ key: Data, host: Bool) -> SessionCipher {
+            SessionCipher(secret: key, clientNonce: saved.prefix(16), serverNonce: saved.suffix(16), isHost: host)
+        }
+        var sender = session(wireless, host: true)
+        var receiver = session(LinkMode.wifi.pairedSecret(saved)!, host: false)
+        var wrong = session(saved, host: false)
+        let packet = try sender.seal(Data([1, 2]))
+        precondition((try? wrong.open(packet)) == nil)
+        precondition((try? receiver.open(packet)) == Data([1, 2]))
+        precondition((try? receiver.open(packet)) == nil)
+        print("PASS paired wireless keys and replay rejection")
         let test = try InputWireTest()
         try test.start()
         dispatchMain()

@@ -19,6 +19,8 @@ final class HostSession {
     }
 
     let connectionUse: ConnectionUse
+    private var isPad = false
+    var padTap: ((UInt16, UInt16) -> Void)?
     private let code: PairingCode?
     private let wiredTarget: UUID?
     private let link: LinkMode
@@ -80,7 +82,7 @@ final class HostSession {
                                      using: linkParameters(address: local)))
     }
 
-    init(nearby: NearbyReceiver, local: LocalAddress, connectionUse: ConnectionUse = .display) {
+    init(nearby: NearbyReceiver, local: LocalAddress, connectionUse: ConnectionUse = .display) throws {
         self.code = nil
         self.link = nearby.mode
         self.connectionUse = connectionUse
@@ -91,14 +93,46 @@ final class HostSession {
         self.peerSupportsResumeFrame = nearby.supportsResumeFrame
         self.peerSupportsPersistentVideo = nearby.supportsPersistentVideo
         self.supportsDesktopSlide = connectionUse == .combined && nearby.supportsDesktopSlide
-        self.wiredSecret = nearby.wiredID.flatMap { WiredTrust.read($0.uuidString) }
+        self.wiredSecret = nearby.mode.pairedSecret(nearby.wiredID.flatMap { WiredTrust.read($0.uuidString) })
         self.numericExchange = wiredSecret == nil ? NumericExchange(isHost: true) : nil
         self.numericStage = wiredSecret == nil ? .commitment : nil
-        wire = FrameWire(NWConnection(host: .ipv4(nearby.address), port: nearby.port,
-                                     using: linkParameters(address: local)))
+        if nearby.mode == .usb {
+            wire = FrameWire(socket: try USBStream(local: local, ip: nearby.address, port: nearby.port))
+        } else {
+            wire = FrameWire(NWConnection(host: .ipv4(nearby.address), port: nearby.port,
+                                         using: linkParameters(address: local, mode: nearby.mode)))
+        }
+    }
+
+    init(padEndpoint: NWEndpoint) {
+        code = nil
+        link = .localNetwork
+        connectionUse = .display
+        version = 2
+        wiredTarget = nil
+        peerSupportsSharedInput = false
+        peerSupportsCompactMove = false
+        peerSupportsResumeFrame = false
+        peerSupportsPersistentVideo = false
+        supportsDesktopSlide = false
+        wiredSecret = nil
+        numericExchange = NumericExchange(isHost: true)
+        numericStage = .commitment
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 8
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterfaceType = .wifi
+        wire = FrameWire(NWConnection(to: padEndpoint, using: params))
+        isPad = true
     }
 
     func start() {
+        guard link != .wifi || wiredSecret != nil else {
+            stop("请先用 USB-C 或雷雳线完成一次配对，再连接 Wi-Fi。")
+            return
+        }
         onStatus?("正在连接接收端…")
         deadline = Date().addingTimeInterval(9)
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -175,6 +209,10 @@ final class HostSession {
                 try authenticate(data)
             } else {
                 let plaintext = try cipher?.open(data)
+                if isPad, deliveredFirstFrame, let p = plaintext, p.count == 5, p.first == 20 {
+                    padTap?(UInt16(p[1]) << 8 | UInt16(p[2]), UInt16(p[3]) << 8 | UInt16(p[4]))
+                    return
+                }
                 if canShareInput, let plaintext, plaintext.count == 2,
                    plaintext.first == SharedInputProtocol.response,
                    let result = SharedInputProtocol.Result(rawValue: plaintext[1]) {
@@ -216,6 +254,9 @@ final class HostSession {
             guard let format = StreamFormat(message: try cipher.open(Data(data.dropFirst(65))), version: 2) else {
                 throw ConnectionProblem("接收端的视频设置无效。")
             }
+            if isPad && (format.size.width != 2048 || format.size.height != 1536 || !format.highDPI || format.codec != .h264) {
+                throw ConnectionProblem("iPad 画面格式不匹配。")
+            }
             self.cipher = cipher
             proposedTrustKey = wiredTarget == nil ? nil : result.trustKey
             numericStage = .enterCode(result.code, format)
@@ -243,7 +284,7 @@ final class HostSession {
     private func authenticate(_ data: Data) throws {
         guard let secret = wiredSecret ?? code?.secret else { return }
         if wiredSecret != nil, data == Data([0]) {
-            throw ConnectionProblem("接收端已忘记雷雳配对。请在菜单选择「忘记雷雳配对」后重新连接。")
+            throw ConnectionProblem("接收端已忘记有线配对。请在菜单选择「忘记有线配对」后重新连接。")
         }
         guard data.count == (version == 1 ? 49 : 51) else {
             throw ConnectionProblem("接收端的握手消息无效。")
@@ -253,7 +294,7 @@ final class HostSession {
         guard let config = try? cipher.open(Data(data.dropFirst(16))),
               let format = StreamFormat(message: config, version: min(version, 2)) else {
             if wiredTarget != nil {
-                throw ConnectionProblem("雷雳配对已失效。请在菜单选择「忘记雷雳配对」后重新连接。")
+                throw ConnectionProblem("有线配对已失效。请在菜单选择「忘记有线配对」后重新连接。")
             }
             throw ConnectionProblem("连接码与接收端不匹配。")
         }
@@ -285,10 +326,10 @@ final class HostSession {
         guard #available(macOS 12.3, *) else {
             throw ConnectionProblem("主机需要 macOS 12.3 或更新版本。")
         }
-        let wired = link == .thunderbolt
-        let limit = version == 1 ? 1 : (wired ? 3 : 4)
+        let wired = link.isCable
+        let limit = isPad ? 2 : version == 1 ? 1 : (wired ? 3 : (link == .wifi ? 2 : 4))
         let source = try HostedDisplay(format: format, maxOutstandingFrames: limit,
-                                       showsCursor: !useSeparatePointer, wired: wired)
+                                       showsCursor: !useSeparatePointer, wired: wired, pad: isPad)
         self.source = source
         source.onDisplay = { [weak self] displayID in
             guard let self else { return }
@@ -382,11 +423,15 @@ final class ReceiverSession {
         case approval
     }
 
-    private let address: LocalAddress
-    private let mode: LinkMode
+    private let address: LocalAddress?
+    private let requestedMode: LinkMode
+    private var mode: LinkMode
     private let format: StreamFormat
     private let secret = randomBytes(count: 16)
-    private var listener: NWListener?
+    private var listeners: [LinkMode: NWListener] = [:]
+    private var bound: [LinkMode: LocalAddress] = [:]
+    private var usb: USBListener?
+    private var watcher: Timer?
     private var peer: FrameWire?
     private var cipher: SessionCipher?
     private var numericStage: NumericStage?
@@ -420,39 +465,85 @@ final class ReceiverSession {
     var onIdle: ((String) -> Void)?
     var onStop: ((String) -> Void)?
 
-    init(address: LocalAddress, mode: LinkMode, format: StreamFormat, advertise: Bool = true) {
+    init(address: LocalAddress?, mode: LinkMode, format: StreamFormat, advertise: Bool = true) {
         self.address = address
         self.mode = mode
+        self.requestedMode = mode
         self.format = format
         self.advertise = advertise
         self.builder = VideoSampleBuilder(codec: format.codec)
     }
 
     func start() throws {
-        let listener = try NWListener(using: linkParameters(address: address), on: .any)
-        self.listener = listener
-        listener.stateUpdateHandler = { [weak self, weak listener] state in
-            guard let self, !self.stopped else { return }
-            switch state {
-            case .ready:
-                guard let port = listener?.port else { return }
-                if self.advertise {
-                    listener?.service = NearbyReceiver.service(address: self.address, port: port, mode: self.mode)
-                }
-                self.onCode?(PairingCode(mode: self.mode, address: self.address.ip,
-                                         port: port, secret: self.secret))
-            case .failed(let error):
-                self.stop("无法接收（\(error.localizedDescription)）。")
-            default:
-                break
+        if requestedMode == .automatic {
+            refreshLinks()
+            watcher = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                self?.refreshLinks()
+            }
+        } else {
+            guard let address else { throw ConnectionProblem("等待网络接口。") }
+            try listen(address, requestedMode)
+        }
+    }
+
+    private func refreshLinks() {
+        guard !stopped else { return }
+        for link in LinkMode.priority {
+            let next = LocalAddress.available(for: link).first
+            guard bound[link] != next else { continue }
+            if mode == link && peer != nil { releasePeer("连接方式已变化，等待主机。") }
+            listeners.removeValue(forKey: link)?.cancel()
+            if link == .usb { usb = nil }
+            bound[link] = nil
+            if let next {
+                do { try listen(next, link) }
+                catch { if bound.isEmpty { onIdle?(error.localizedDescription) } }
             }
         }
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let self, !self.stopped, self.peer == nil else {
-                connection.cancel()
-                return
+    }
+
+    private func listen(_ local: LocalAddress, _ link: LinkMode) throws {
+        if link == .usb {
+            let listener = try USBListener(local: local) { [weak self] wire in
+                guard let self, self.bound[link] == local else { wire.close(); return }
+                self.accept(wire, link)
             }
-            self.accept(connection)
+            usb = listener
+            bound[link] = local
+            if peer == nil { onCode?(PairingCode(mode: link, address: local.ip, port: listener.port, secret: secret)) }
+            return
+        }
+        let listener = try NWListener(using: linkParameters(address: local, mode: link), on: .any)
+        listeners[link] = listener
+        bound[link] = local
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener, !self.stopped, self.listeners[link] === listener else { return }
+            switch state {
+            case .ready:
+                guard let port = listener.port else { return }
+                if self.advertise {
+                    listener.service = NearbyReceiver.service(address: local, port: port, mode: link)
+                }
+                if self.peer == nil {
+                    self.onCode?(PairingCode(mode: link, address: local.ip, port: port, secret: self.secret))
+                }
+            case .failed(let error):
+                self.listeners.removeValue(forKey: link)?.cancel()
+                self.bound[link] = nil
+                if self.requestedMode != .automatic { self.stop("无法接收（\(error.localizedDescription)）。") }
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            guard let self, let listener, self.listeners[link] === listener else { connection.cancel(); return }
+            if link == .wifi {
+                guard case .hostPort(.ipv4(let ip), _) = connection.endpoint,
+                      local.sharesSubnet(with: ip), WiredTrust.read(WiredTrust.receiverAccount) != nil else {
+                    connection.cancel()
+                    return
+                }
+            }
+            self.accept(FrameWire(connection), link)
         }
         listener.start(queue: .main)
     }
@@ -485,15 +576,19 @@ final class ReceiverSession {
         guard !stopped else { return }
         stopped = true
         stopSharedInput(resumeVideo: false)
-        listener?.cancel()
-        listener = nil
+        watcher?.invalidate()
+        usb = nil
+        listeners.values.forEach { $0.cancel() }
+        listeners.removeAll()
+        bound.removeAll()
         peer?.close()
         peer = nil
         onStop?(message)
     }
 
-    private func accept(_ connection: NWConnection) {
-        let wire = FrameWire(connection)
+    private func accept(_ wire: FrameWire, _ link: LinkMode) {
+        guard !stopped, peer == nil else { wire.close(); return }
+        mode = link
         peer = wire
         wire.onInputBatchEnd = { [weak self] in self?.deliverMove() }
         wire.onClose = { [weak self] in self?.releasePeer($0) }
@@ -509,6 +604,9 @@ final class ReceiverSession {
         guard let peer else { return }
         do {
             if cipher == nil {
+                if mode == .wifi && (data.count != 17 || data.first != NumericMessage.trustedHello.rawValue) {
+                    throw ConnectionProblem("Wi-Fi 仅接受已配对的主机。")
+                }
                 if numericStage != nil || (data.count == 33 && data.first == NumericMessage.hostCommitment.rawValue) {
                     try receiveNumeric(data, from: peer)
                     return
@@ -516,7 +614,7 @@ final class ReceiverSession {
                 let clientNonce: Data
                 let sessionSecret: Data
                 if data.count == 17, data.first == NumericMessage.trustedHello.rawValue {
-                    guard mode == .thunderbolt, let saved = WiredTrust.read(WiredTrust.receiverAccount) else {
+                    guard let saved = mode.pairedSecret(WiredTrust.read(WiredTrust.receiverAccount)) else {
                         peer.send(Data([0]))
                         return
                     }
@@ -524,7 +622,7 @@ final class ReceiverSession {
                     sessionSecret = saved
                     trustedConnection = true
                 } else {
-                    guard data.count == 16 else { throw ConnectionProblem("握手数据无效。") }
+                    guard mode != .usb, requestedMode != .automatic, data.count == 16 else { throw ConnectionProblem("握手数据无效。") }
                     clientNonce = data
                     sessionSecret = secret
                 }
@@ -537,7 +635,7 @@ final class ReceiverSession {
             }
             guard let plaintext = try cipher?.open(data) else { return }
             if !authenticated {
-                let remember = mode == .thunderbolt && numericPeer && plaintext.count == 3
+                let remember = mode.isCable && numericPeer && plaintext.count == 3
                     && plaintext.first == 1 && plaintext.last == rememberWiredPairing
                     && plaintext[1] <= 1
                 guard plaintext == startMessage || plaintext == startMessageWithPointer || remember else {
@@ -559,7 +657,7 @@ final class ReceiverSession {
             }
             // Authenticate every packet in order. Only adjacent absolute
             // moves may replace each other. Clicks and drags are barriers.
-            if peer.readingInput, sharedInputActive, mode == .thunderbolt, trustedConnection,
+            if peer.readingInput, sharedInputActive, mode.supportsTrustedInput, trustedConnection,
                let move = SharedInputEvent.decodeMove(plaintext) {
                 if let prior = moves.store(move) { onSharedInputEvent?(prior) }
                 return
@@ -613,7 +711,7 @@ final class ReceiverSession {
     }
 
     private func receiveSharedInput(_ plaintext: Data, from peer: FrameWire) throws {
-        guard mode == .thunderbolt, trustedConnection else {
+        guard mode.supportsTrustedInput, trustedConnection else {
             throw ConnectionProblem("此连接未获准共享键盘鼠标。")
         }
         if plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.prepareCombined]),
@@ -709,7 +807,7 @@ final class ReceiverSession {
             let config = try cipher.seal(format.message)
             self.cipher = cipher
             numericStage = .waitingForHost
-            proposedTrustKey = mode == .thunderbolt ? result.trustKey : nil
+            proposedTrustKey = mode.isCable ? result.trustKey : nil
             onNumericCode?(result.code)
             peer.send(NumericMessage.receiverReveal.packet(exchange.reveal + config))
         default:

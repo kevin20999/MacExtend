@@ -2,7 +2,10 @@ import CryptoKit
 import Darwin
 import Foundation
 import Network
+#if os(macOS)
 import SystemConfiguration
+import IOKit
+#endif
 
 struct ConnectionProblem: LocalizedError {
     let errorDescription: String?
@@ -12,9 +15,26 @@ struct ConnectionProblem: LocalizedError {
     }
 }
 
+#if os(macOS)
 enum LinkMode: String {
+    case automatic = "A"
+    case usb = "U"
     case thunderbolt = "T"
     case localNetwork = "L"
+    case wifi = "W"
+
+    static let priority: [LinkMode] = [.thunderbolt, .usb, .wifi]
+    var isCable: Bool { self == .usb || self == .thunderbolt }
+    var supportsTrustedInput: Bool { self == .thunderbolt || self == .usb || self == .wifi }
+
+    func pairedSecret(_ saved: Data?) -> Data? {
+        guard supportsTrustedInput, let saved, saved.count == 32 else { return nil }
+        if self == .thunderbolt { return saved }
+        // A Wi-Fi session cannot reuse a Thunderbolt handshake.
+        let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: saved),
+            info: Data((self == .usb ? "MacExtend USB NCM v1" : "MacExtend paired Wi-Fi v1").utf8), outputByteCount: 32)
+        return key.withUnsafeBytes { Data($0) }
+    }
 }
 
 struct LocalAddress: Equatable {
@@ -29,8 +49,39 @@ struct LocalAddress: Equatable {
         }
     }
 
+    // Exclude USB routers, phone tethering, docks and private anpi interfaces.
+    static func macUSB(_ name: String) -> Bool {
+        guard name.hasPrefix("en"), let match = IOBSDNameMatching(0, 0, name) else { return false }
+        var node = IOServiceGetMatchingService(0, match)
+        var ncm = false
+        while node != 0 {
+            let current = node
+            defer { IOObjectRelease(current) }
+            if IOObjectConformsTo(node, "AppleUSBDeviceNCM11Data") != 0 { return true }
+            if IOObjectConformsTo(node, "AppleUSBNCMData") != 0 { ncm = true }
+            if ncm && IOObjectConformsTo(node, "IOUSBHostDevice") != 0 {
+                func property(_ key: String) -> Any? {
+                    IORegistryEntryCreateCFProperty(node, key as CFString, nil, 0)?.takeRetainedValue()
+                }
+                return property("idVendor") as? Int == 0x05ac && property("USB Product Name") as? String == "Mac"
+            }
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent) == KERN_SUCCESS else { break }
+            node = parent
+        }
+        return false
+    }
+
     static func available(for mode: LinkMode) -> [LocalAddress] {
+        if mode == .automatic {
+            return LinkMode.priority.flatMap { available(for: $0) }
+        }
         let bridgeNames = thunderboltInterfaces()
+        let networkInterfaces = mode == .wifi ? (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []) : []
+        let wireless = networkInterfaces.compactMap { interface -> String? in
+            guard SCNetworkInterfaceGetInterfaceType(interface) == kSCNetworkInterfaceTypeIEEE80211 else { return nil }
+            return SCNetworkInterfaceGetBSDName(interface) as String?
+        }
         var interfaces: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&interfaces) == 0, let interfaces else { return [] }
         defer { freeifaddrs(interfaces) }
@@ -42,8 +93,13 @@ struct LocalAddress: Equatable {
                   entry.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING)
             else { continue }
             switch mode {
+            case .automatic: continue
+            case .usb:
+                guard macUSB(name) else { continue }
             case .thunderbolt:
                 guard bridgeNames.contains(name) else { continue }
+            case .wifi:
+                guard wireless.contains(name) else { continue }
             case .localNetwork:
                 guard name.hasPrefix("en"), !bridgeNames.contains(name) else { continue }
             }
@@ -102,7 +158,7 @@ struct PairingCode {
         let parts = text.split(whereSeparator: \.isWhitespace)
         guard parts.count == 3, parts[0].hasPrefix("MX"), parts[0].count == 4,
               let version = Int(parts[0].dropFirst(2).prefix(1)), (1...3).contains(version),
-              let mode = LinkMode(rawValue: String(parts[0].suffix(1))),
+              let mode = LinkMode(rawValue: String(parts[0].suffix(1))), mode != .wifi, mode != .automatic, mode != .usb,
               let secret = Data(base64Encoded: String(parts[2])), secret.count == 16 else {
             throw ConnectionProblem("连接码无效。请从接收端复制完整的一行。")
         }
@@ -116,12 +172,15 @@ struct PairingCode {
     }
 }
 
+#endif
+
 func randomBytes(count: Int) -> Data {
     var randomness = SystemRandomNumberGenerator()
     return Data((0..<count).map { _ in UInt8.random(in: .min ... .max, using: &randomness) })
 }
 
-func linkParameters(address: LocalAddress) -> NWParameters {
+#if os(macOS)
+func linkParameters(address: LocalAddress, mode: LinkMode = .localNetwork) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.noDelay = true
     tcp.enableKeepalive = true
@@ -130,8 +189,14 @@ func linkParameters(address: LocalAddress) -> NWParameters {
     tcp.keepaliveCount = 3
     let parameters = NWParameters(tls: nil, tcp: tcp)
     parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(address.ip), port: .any)
+    if mode == .wifi {
+        parameters.requiredInterfaceType = .wifi
+        (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+    }
     return parameters
 }
+
+#endif
 
 struct SessionCipher {
     private let sendingKey: SymmetricKey
@@ -169,8 +234,18 @@ struct SessionCipher {
 }
 
 // All socket callbacks and state transitions run on the main queue.
+protocol StreamSocket: AnyObject {
+    var ready: (() -> Void)? { get set }
+    var failure: ((String) -> Void)? { get set }
+    func start()
+    func write(_ data: Data, processed: (() -> Void)?)
+    func cancel()
+    func receive(minimum: Int, maximum: Int, completion: @escaping (Data?) -> Void)
+}
+
 final class FrameWire {
-    private let connection: NWConnection
+    private let connection: NWConnection?
+    private let socket: StreamSocket?
     private var closed = false
     private static let maxPacketSize = 4 * 1024 * 1024
     // Only the receiver opts in, after approval of a shared input session.
@@ -186,9 +261,21 @@ final class FrameWire {
 
     init(_ connection: NWConnection) {
         self.connection = connection
+        socket = nil
+    }
+
+    init(socket: StreamSocket) {
+        self.socket = socket
+        connection = nil
     }
 
     func start() {
+        guard let connection else {
+            socket?.ready = { [weak self] in self?.onReady?(); self?.readHeader() }
+            socket?.failure = { [weak self] in self?.fail($0) }
+            socket?.start()
+            return
+        }
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -213,6 +300,10 @@ final class FrameWire {
         var count = UInt32(body.count).bigEndian
         var packet = withUnsafeBytes(of: &count) { Data($0) }
         packet.append(body)
+        guard let connection else {
+            socket?.write(packet, processed: processed)
+            return
+        }
         connection.send(content: packet, completion: .contentProcessed { [weak self] error in
             if let error { self?.fail("发送中断（\(error.localizedDescription)）。") }
             else { processed?() }
@@ -222,8 +313,9 @@ final class FrameWire {
     func close() {
         guard !closed else { return }
         closed = true
-        connection.stateUpdateHandler = nil
-        connection.cancel()
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        socket?.cancel()
     }
 
     private func fail(_ message: String) {
@@ -256,12 +348,21 @@ final class FrameWire {
 
     // Keep a small bounded number of short reads ready. If the main queue
     // is busy, multiple completions can be drained in the same turn.
+    private func receive(minimumIncompleteLength min: Int, maximumLength max: Int,
+                         handler: @escaping (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void) {
+        if let socket {
+            socket.receive(minimum: min, maximum: max) { handler($0, nil, $0 == nil, nil) }
+        } else {
+            connection?.receive(minimumIncompleteLength: min, maximumLength: max, completion: handler)
+        }
+    }
+
     private func readInput() {
         guard !closed else { return }
         let depth = readingInput ? 4 : 1
         while outstanding < depth {
             outstanding += 1
-            connection.receive(minimumIncompleteLength: 1, maximumLength: Self.inputChunk) {
+            receive(minimumIncompleteLength: 1, maximumLength: Self.inputChunk) {
                 [weak self] data, _, _, error in
                 guard let self, !self.closed else { return }
                 self.outstanding -= 1
@@ -318,7 +419,7 @@ final class FrameWire {
 
     private func read(count: Int, completion: @escaping (Data) -> Void) {
         guard !closed else { return }
-        connection.receive(minimumIncompleteLength: count, maximumLength: count) {
+        receive(minimumIncompleteLength: count, maximumLength: count) {
             [weak self] data, _, _, error in
             guard let self, !self.closed else { return }
             if let error {

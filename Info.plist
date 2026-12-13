@@ -31,6 +31,7 @@
     <key>NSBonjourServices</key>
     <array>
         <string>_macextend._tcp</string>
+        <string>_mxpad._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过雷雳网桥或局域网，将扩展桌面发送到你的另一台 Mac。</string>

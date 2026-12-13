@@ -19,9 +19,11 @@ for architecture in arm64 x86_64; do
     target="$architecture-apple-macos11.0"
     xcrun clang -target "$target" -isysroot "$sdk" -fobjc-arc "$clang_optimization" \
         -c Sources/VirtualDisplay.m -o "$build_dir/VirtualDisplay-$architecture.o"
+    xcrun clang -target "$target" -isysroot "$sdk" -fobjc-arc "$clang_optimization" \
+        -c Sources/BooxUSB.m -o "$build_dir/BooxUSB-$architecture.o"
     xcrun swiftc -swift-version 5 -target "$target" -sdk "$sdk" \
-        -module-cache-path Build/ModuleCache -import-objc-header Sources/VirtualDisplay.h \
-        "$swift_optimization" Sources/*.swift "$build_dir/VirtualDisplay-$architecture.o" \
+        -module-cache-path Build/ModuleCache -import-objc-header Sources/MacExtend.h \
+        "$swift_optimization" Sources/*.swift "$build_dir/BooxUSB-$architecture.o" -framework IOKit "$build_dir/VirtualDisplay-$architecture.o" \
         -Xlinker -weak_framework -Xlinker ScreenCaptureKit -o "$build_dir/MacExtend-$architecture"
 done
 
