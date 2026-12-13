@@ -61,7 +61,7 @@ private struct SelectionField<Choices: View>: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(title).fontWeight(.medium).frame(width: 88, alignment: .leading)
+            Text(title).fontWeight(.medium).frame(width: 96, alignment: .leading)
             if locked {
                 field
             } else {
@@ -77,7 +77,7 @@ private struct SelectionField<Choices: View>: View {
                 }
             }
         }
-        .font(.system(size: 20))
+        .font(.system(size: 18, weight: .medium))
     }
 
     private var field: some View {
@@ -133,7 +133,9 @@ struct ConnectionPanel: View {
     @ObservedObject var app: AppController
     @Environment(\.colorScheme) private var theme
     private var locked: Bool { app.host != nil || app.receiver != nil }
-    private var mode: ConnectionUse { app.selectedConnectionUse }
+    private var mode: ConnectionUse { app.host?.connectionUse ?? app.selectedConnectionUse }
+    private var receiverName: String { app.selectedReceiver?.name ?? "另一台 Mac" }
+    private var canSwitch: Bool { app.connected && app.host?.canShareInput == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -163,8 +165,8 @@ struct ConnectionPanel: View {
                 }
             }
             .padding(.horizontal, 34)
-            .padding(.top, 35)
-            .padding(.bottom, 32)
+            .padding(.top, 32)
+            .padding(.bottom, 28)
         }
         .frame(minWidth: 640, minHeight: 486)
         .background(theme == .dark ? Color(white: 0.13) : Color(white: 0.97))
@@ -210,21 +212,7 @@ struct ConnectionPanel: View {
                 }
             }
             if !app.useDirectCode, !app.enteringDigits, let device = app.selectedReceiver, device.wiredID != nil {
-                let routes = device.routes(in: app.nearbyChoices)
-                HStack(spacing: 0) {
-                    Text("连接方式").frame(width: 88, alignment: .leading)
-                    Picker("连接方式", selection: Binding(get: { app.linkPreference }, set: app.selectLink)) {
-                        ForEach([LinkMode.automatic] + LinkMode.priority, id: \.self) { link in
-                            Text(link.label).tag(link)
-                                .disabled(link != .automatic && !routes.contains { $0.mode == link })
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .disabled(locked && !app.connected)
-                }
-                .font(.system(size: 16, weight: .medium))
-                .padding(.top, 13)
+                linkSelector(device)
             }
             if app.enteringDigits || (app.useDirectCode && !locked) {
                 VStack(spacing: 20) {
@@ -242,21 +230,64 @@ struct ConnectionPanel: View {
                         .cornerRadius(10)
                 }
                 .frame(maxHeight: .infinity)
-            } else {
-                VStack(spacing: 0) {
-                    modeRow(.display)
-                    modeRow(.combined)
+            } else if app.connected {
+                ScrollView {
+                    modes.padding(.vertical, 8)
                 }
-                .padding(.top, 8)
-                .frame(maxHeight: .infinity)
+            } else {
+                modes.padding(.top, 8)
             }
-            Text(app.linkNotice ?? app.status)
-                .font(.system(size: 14))
-                .lineLimit(2)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 40)
-            hostActions
+            let notice = app.linkNotice ?? app.status
+            if !app.connected || !notice.isEmpty {
+                Text(notice)
+                    .font(.system(size: 14))
+                    .lineLimit(2)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 40)
+            }
+            hostActions.padding(.top, app.connected && notice.isEmpty ? 12 : 0)
+        }
+    }
+
+    private func linkSelector(_ device: NearbyReceiver) -> some View {
+        let routes = device.routes(in: app.nearbyChoices)
+        let highlight = theme == .dark ? Color.white.opacity(0.17) : Color.white
+        return HStack(spacing: 0) {
+            Text("连接方式").frame(width: 96, alignment: .leading)
+            HStack(spacing: 2) {
+                ForEach([LinkMode.automatic] + LinkMode.priority, id: \.self) { link in
+                    let selected = link == app.linkPreference
+                    let available = link == .automatic || routes.contains { $0.mode == link }
+                    Button(action: { app.selectLink(link) }) {
+                        Text(link.label)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(Color.primary.opacity(selected ? 1 : 0.74))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(selected ? highlight : .clear))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(OptionStyle())
+                    .disabled(!available)
+                    .opacity(available || selected ? 1 : 0.5)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.075)))
+            .disabled(locked && !app.connected)
+        }
+        .font(.system(size: 18, weight: .medium))
+        .padding(.top, 16)
+    }
+
+    private var modes: some View {
+        VStack(spacing: 0) {
+            ForEach([ConnectionUse.display, .combined], id: \.rawValue) { use in
+                modeRow(use)
+                if app.connected && mode == use { inlineHelp }
+            }
         }
     }
 
@@ -265,15 +296,33 @@ struct ConnectionPanel: View {
             return "需要已配对的 Wi-Fi 或有线直连"
         }
         if !app.supports(use), app.selectedReceiver != nil { return "请更新接收端" }
-        let active = app.connected && use == mode
         switch use {
-        case .display: return active ? "可将窗口拖到扩展屏" : "把另一台 Mac 当副屏"
-        case .combined:
-            if active && !app.hasControlSpace {
-                return app.sharedInputRequested ? "按 ⌃⌥Esc 返回扩展桌面" : "点下方按钮切换桌面"
-            }
-            return active && app.sharedInputRequested ? "反向横滑返回扩展桌面" : "在扩展屏上四指横滑"
+        case .display: return "把另一台 Mac 当副屏"
+        case .combined: return "一套键鼠控制两台 Mac"
         }
+    }
+
+    private var inlineHelp: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if mode == .combined {
+                if app.preparingSpace {
+                    Text("正在准备桌面切换…")
+                } else if canSwitch && app.hasControlSpace {
+                    SwipeGuide(receiverName: receiverName, returning: app.sharedInputRequested)
+                } else if canSwitch {
+                    Text("点下方按钮切换桌面，把鼠标移到另一台 Mac 上就能控制它。\n按 ⌃⌥Esc（Control + Option + Esc）返回扩展桌面。")
+                } else {
+                    Text("当前连接仅支持扩展屏。")
+                }
+                Rectangle().fill(Color.black.opacity(0.25)).frame(height: 1)
+            }
+            DisplayArrangement()
+        }
+        .foregroundColor(Color(red: 0.22, green: 0.18, blue: 0.10))
+        .padding(.horizontal, 24)
+        .padding(.vertical, 21)
+        .background(PaperNote())
+        .padding(.bottom, 4)
     }
 
     private func modeRow(_ use: ConnectionUse) -> some View {
@@ -311,7 +360,7 @@ struct ConnectionPanel: View {
             }
             .foregroundColor(.primary)
             .frame(maxWidth: .infinity, minHeight: 78, maxHeight: .infinity)
-            .overlay(Color.primary.opacity(0.11).frame(height: 1), alignment: .bottom)
+            .overlay(Color.primary.opacity(app.connected && selected ? 0 : 0.11).frame(height: 1), alignment: .bottom)
             .contentShape(Rectangle())
             .opacity(disabled && !selected ? 0.72 : 1)
         }
@@ -321,13 +370,12 @@ struct ConnectionPanel: View {
     }
 
     private var switchTitle: String {
-        return app.sharedInputRequested ? "返回扩展桌面" : "切到接收端桌面"
+        return app.sharedInputRequested ? "返回扩展桌面" : "切到\(receiverName) 的桌面"
     }
 
     private var hostActions: some View {
         HStack(spacing: 14) {
             if app.host != nil {
-                let canSwitch = app.connected && app.host?.canShareInput == true
                 Button(app.connected ? "断开连接" : "取消连接", action: app.disconnect)
                     .buttonStyle(ActionStyle(primary: false))
                     .frame(width: canSwitch || app.enteringDigits ? 204 : nil)
@@ -404,5 +452,153 @@ struct ConnectionPanel: View {
     private var receiverTitle: String {
         if app.connected { return "已连接到主机" }
         return app.receiver == nil ? "将这台 Mac 用作接收端" : "等待主机连接"
+    }
+}
+
+private struct PaperNote: View {
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let height = geometry.size.height
+            let fold: CGFloat = 26
+            let crease = width - fold
+            Path { path in
+                path.move(to: .zero)
+                path.addLine(to: CGPoint(x: crease, y: 0))
+                path.addLine(to: CGPoint(x: width, y: fold))
+                path.addLine(to: CGPoint(x: width, y: height))
+                path.addLine(to: CGPoint(x: 0, y: height))
+                path.closeSubpath()
+            }
+            .fill(LinearGradient(colors: [
+                Color(red: 1, green: 0.936, blue: 0.658),
+                Color(red: 1, green: 0.966, blue: 0.788)
+            ], startPoint: .top, endPoint: .bottom))
+            Path { path in
+                path.move(to: CGPoint(x: crease, y: 0))
+                path.addLine(to: CGPoint(x: crease, y: fold - 5))
+                path.addQuadCurve(to: CGPoint(x: crease + 5, y: fold),
+                                  control: CGPoint(x: crease, y: fold))
+                path.addLine(to: CGPoint(x: width, y: fold))
+                path.closeSubpath()
+            }
+            .fill(Color(red: 0.928, green: 0.797, blue: 0.414))
+            .shadow(color: Color.black.opacity(0.17), radius: 2, x: -1, y: 2)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .shadow(color: Color.black.opacity(0.19), radius: 4, y: 3)
+    }
+}
+
+private struct GuideIcon: View {
+    enum Kind { case desktop, swipe(Bool), arrangement }
+    let kind: Kind
+    private let ink = Color(red: 0.38, green: 0.29, blue: 0.10)
+
+    private func outline(_ w: CGFloat, _ h: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 3)
+            .strokeBorder(ink, lineWidth: 1.6)
+            .frame(width: w, height: h)
+    }
+
+    var body: some View {
+        ZStack {
+            switch kind {
+            case .desktop:
+                VStack(spacing: 0) {
+                    outline(28, 18)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(ink.opacity(0.15)))
+                        .overlay(Image(systemName: "cursorarrow").font(.system(size: 10)))
+                    Rectangle().frame(width: 3, height: 2)
+                    Capsule().frame(width: 12, height: 2)
+                }
+            case .swipe(let left):
+                outline(28, 22)
+                VStack(spacing: 1) {
+                    Image(systemName: left ? "arrow.left" : "arrow.right").font(.system(size: 8, weight: .bold))
+                    HStack(spacing: 1.5) {
+                        ForEach(0..<4) { index in
+                            Capsule().frame(width: 2.5, height: 6)
+                                .offset(y: [1, -1, 0, 1][index])
+                        }
+                    }
+                }
+            case .arrangement:
+                outline(20, 15).offset(x: -4, y: -3.5)
+                outline(20, 15)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color(red: 1, green: 0.96, blue: 0.76)))
+                    .offset(x: 4, y: 3.5)
+            }
+        }
+        .frame(width: 28, height: 22)
+        .foregroundColor(ink)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SwipeGuide: View {
+    let receiverName: String
+    let returning: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(returning ? "如何切回扩展屏？" : "如何切到\(receiverName) 原来的桌面？")
+                .font(.system(size: 18, weight: .semibold))
+
+            HStack(spacing: 16) {
+                GuideIcon(kind: .desktop)
+                Text("把鼠标指针移到\(receiverName) 的屏幕上。")
+            }
+            HStack(spacing: 16) {
+                GuideIcon(kind: .swipe(!returning))
+                Text("在这台 Mac 的触控板上，") + Text(returning ? "四指一起向右滑。" : "四指一起向左滑。").bold()
+            }
+        }
+        .font(.system(size: 16))
+    }
+}
+
+private struct DisplayArrangement: View {
+    @State private var openFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("调整屏幕位置").font(.system(size: 18, weight: .semibold))
+            HStack(spacing: 16) {
+                GuideIcon(kind: .arrangement)
+                Text("点「排列」，按实际位置拖动屏幕图块。").font(.system(size: 15))
+                Spacer(minLength: 0)
+                Button(action: openSettings) {
+                    Label("打开显示器设置", systemImage: "arrow.up.forward.square")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 12)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.075)))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.black.opacity(0.14)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(OptionStyle())
+                .fixedSize()
+                .alert(isPresented: $openFailed) {
+                    Alert(title: Text("无法打开显示器设置"),
+                          message: Text("请从苹果菜单打开系统设置，选择「显示器」后点「排列」。"))
+                }
+            }
+        }
+    }
+
+    private func openSettings() {
+        let legacy = "com.apple.preference.displays"
+        let panes: [String]
+        if #available(macOS 13, *) {
+            panes = ["com.apple.Displays-Settings.extension", legacy]
+        } else {
+            panes = [legacy]
+        }
+        for pane in panes {
+            if let url = URL(string: "x-apple.systempreferences:" + pane),
+               NSWorkspace.shared.open(url) { return }
+        }
+        openFailed = true
     }
 }

@@ -59,7 +59,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var generated = ""
     @Published private(set) var awaitingApproval = false
-    @Published private(set) var connected = false
+    @Published private(set) var connected = false {
+        didSet {
+            if connected != oldValue && !isReceiver { resizeForGuide() }
+        }
+    }
     @Published private(set) var preparingSpace = false
     @Published private(set) var preferredUse = ConnectionUse(
         rawValue: UserDefaults.standard.integer(forKey: "MacExtendConnectionMode")) ?? .display
@@ -228,6 +232,29 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         browser?.cancel()
         host?.stop()
         receiver?.stop()
+    }
+
+    private var guideResize: (original: NSRect, expanded: NSRect)?
+
+    private func resizeForGuide() {
+        let previous = guideResize
+        guideResize = nil
+        guard !window.isZoomed, !window.styleMask.contains(.fullScreen),
+              let visible = window.screen?.visibleFrame else { return }
+        let original = window.frame
+        if connected {
+            let preferred: CGFloat = host?.connectionUse == .combined ? 714 : 578
+            let height = min(preferred, visible.height)
+            guard height > original.height else { return }
+            var frame = original
+            frame.origin.y = max(visible.minY, original.maxY - height)
+            frame.size.height = height
+            window.setFrame(frame, display: true)
+            guideResize = (original, window.frame)
+        } else if let previous, original == previous.expanded {
+            // Restore only when the user has not moved or resized the window.
+            window.setFrame(window.constrainFrameRect(previous.original, to: window.screen), display: true)
+        }
     }
 
     private func buildWindow() {
