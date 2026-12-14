@@ -32,9 +32,9 @@ cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 xcrun lipo -create "$build_dir/MacExtend-arm64" "$build_dir/MacExtend-x86_64" -output "$executable"
 
 if [[ -n "${MAC_EXTEND_SIGN_IDENTITY:-}" ]]; then
-    codesign --force --options runtime --timestamp --sign "$MAC_EXTEND_SIGN_IDENTITY" "$app"
+    codesign --force --entitlements Audio.entitlements --options runtime --timestamp --sign "$MAC_EXTEND_SIGN_IDENTITY" "$app"
 else
-    codesign --force --sign - "$app"
+    codesign --force --entitlements Audio.entitlements --sign - "$app"
 fi
 codesign --verify --strict --deep --all-architectures "$app"
 xcrun lipo -archs "$executable"

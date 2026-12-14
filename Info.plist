@@ -33,8 +33,10 @@
         <string>_macextend._tcp</string>
         <string>_mxpad._tcp</string>
     </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>仅在你启动自动校准时，用麦克风测量扬声器延迟。声音在本机处理，不保存录音。</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>开启扩展屏声音播放时，将这台 Mac 的系统声音发送给已配对的 Mac。</string>
+    <string>在选中的本机扬声器上同步播放系统声音。只有开启雷雳扩展屏扬声器后，声音才会发送到已配对的 Mac。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过雷雳网桥或局域网，将扩展桌面发送到你的另一台 Mac。</string>
 </dict>

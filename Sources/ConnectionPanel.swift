@@ -230,15 +230,13 @@ struct ConnectionPanel: View {
                         .cornerRadius(10)
                 }
                 .frame(maxHeight: .infinity)
-            } else if app.connected {
+            } else {
                 ScrollView {
                     VStack(spacing: 18) {
                         modes
-                        if app.host?.canPlayAudio == true { speakerOptions }
+                        SpeakerControls(mixer: app.mixer)
                     }.padding(.vertical, 8)
                 }
-            } else {
-                modes.padding(.top, 8)
             }
             let notice = app.linkNotice ?? app.status
             if !app.connected || !notice.isEmpty {
@@ -285,62 +283,11 @@ struct ConnectionPanel: View {
         .padding(.top, 16)
     }
 
-    private var speakerOptions: some View {
-        let followsHost = app.speakerMode == .both
-        let label = followsHost ? "扩展屏最大音量" : "扩展屏音量"
-        let percent = Int((app.speakerVolume * 100).rounded())
-        let hint = "跟随主机音量变化，最高不超过 \(percent)%。"
-        return VStack(alignment: .leading, spacing: followsHost ? 10 : 18) {
-            HStack(spacing: 0) {
-                Text("声音播放").frame(width: 96, alignment: .leading)
-                HStack(spacing: 2) {
-                    ForEach(SpeakerMode.allCases, id: \.self) { option in
-                        let selected = option == app.speakerMode
-                        Button(action: { app.chooseSpeaker(option) }) {
-                            HStack(spacing: 7) {
-                                if selected { Image(systemName: "speaker.wave.2.fill") }
-                                Text(option.rawValue)
-                            }
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(selected ? .white : Color.primary.opacity(0.75))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 34)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(selected ? selectionBlue : .clear))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(OptionStyle())
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                }
-                .padding(3)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.075)))
-            }
-            if app.speakerMode != .local {
-                HStack(spacing: 14) {
-                    Text(label).fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: "speaker.fill").font(.system(size: 14))
-                    Slider(value: $app.speakerVolume, in: 0...1).accessibilityLabel(Text(label))
-                        .help(followsHost ? hint : "单独调节扩展屏音量。")
-                    Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
-                    Text("\(percent)%")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 46, alignment: .trailing)
-                }
-                if followsHost {
-                    Text(hint)
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .font(.system(size: 18, weight: .medium))
-    }
-
     private var modes: some View {
         VStack(spacing: 0) {
             ForEach([ConnectionUse.display, .combined], id: \.rawValue) { use in
                 modeRow(use)
-                if app.connected && mode == use { inlineHelp }
+                if app.connected && mode == use && app.guideExpanded { inlineHelp }
             }
         }
     }
@@ -382,10 +329,11 @@ struct ConnectionPanel: View {
     private func modeRow(_ use: ConnectionUse) -> some View {
         let selected = mode == use
         let disabled = locked || !app.supports(use)
+        let compact = app.connected || !app.mixer.routes.isEmpty
         return Button(action: { app.chooseMode(use) }) {
             HStack(spacing: 0) {
                 Image(systemName: use.symbol)
-                    .font(.system(size: 29))
+                    .font(.system(size: compact ? 25 : 29))
                     .scaleEffect(x: use == .display ? -1 : 1, y: 1)
                     .overlay(Group {
                         if use == .combined {
@@ -393,17 +341,18 @@ struct ConnectionPanel: View {
                         }
                     })
                     .foregroundColor(selected ? selectionBlue : .primary)
-                    .frame(width: 62)
-                    .padding(.trailing, 18)
+                    .frame(width: compact ? 44 : 62)
+                    .padding(.trailing, compact ? 12 : 18)
                 Text(use.title)
-                    .font(.system(size: 24, weight: .semibold))
-                    .frame(width: 186, alignment: .leading)
+                    .font(.system(size: compact ? 20 : 24, weight: .semibold))
+                    .frame(width: compact ? 166 : 186, alignment: .leading)
                 Text(hint(use))
-                    .font(.system(size: 19))
+                    .font(.system(size: compact ? 16 : 19))
                     .foregroundColor(Color.primary.opacity(0.73))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                 Spacer(minLength: 4)
+                if app.connected && selected { Color.clear.frame(width: 110, height: 1) }
                 Circle()
                     .fill(selected ? Color.white : .clear)
                     .overlay(Circle().strokeBorder(selected ? selectionBlue : Color.secondary,
@@ -413,7 +362,7 @@ struct ConnectionPanel: View {
                     .accessibilityHidden(true)
             }
             .foregroundColor(.primary)
-            .frame(maxWidth: .infinity, minHeight: 78, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: compact ? 66 : 78, maxHeight: compact ? 66 : .infinity)
             .overlay(Color.primary.opacity(app.connected && selected ? 0 : 0.11).frame(height: 1), alignment: .bottom)
             .contentShape(Rectangle())
             .opacity(disabled && !selected ? 0.72 : 1)
@@ -421,6 +370,22 @@ struct ConnectionPanel: View {
         .buttonStyle(OptionStyle())
         .disabled(disabled)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .overlay(Group {
+            if app.connected && selected {
+                Button(action: app.toggleGuide) {
+                    HStack(spacing: 6) {
+                        Text(app.guideExpanded ? "收起说明" : "使用说明")
+                        Image(systemName: app.guideExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(Color.accentColor.opacity(0.10)).cornerRadius(8)
+                }.buttonStyle(PlainButtonStyle())
+                .padding(.trailing, 50)
+            }
+        }, alignment: .trailing)
     }
 
     private var switchTitle: String {
@@ -654,5 +619,84 @@ private struct DisplayArrangement: View {
                NSWorkspace.shared.open(url) { return }
         }
         openFailed = true
+    }
+}
+
+private struct SpeakerControls: View {
+    @ObservedObject var mixer: SpeakerMixer
+    @State private var calibration = false
+
+    var body: some View {
+        if !mixer.routes.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Divider()
+                HStack {
+                    Text("扬声器").font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                    Button(action: mixer.toggleMute) {
+                        Label(mixer.gain == 0 ? "主机已静音" : "主机音量 \(Int((mixer.gain * 100).rounded()))%",
+                              systemImage: mixer.gain == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(PlainButtonStyle()).foregroundColor(.secondary)
+                    .help("切换主机静音")
+                }
+                ForEach(mixer.routes) { row in
+                    HStack(spacing: 12) {
+                        Image(systemName: row.symbol).font(.system(size: 19)).frame(width: 30)
+                        Text(row.name).font(.system(size: 16, weight: .medium))
+                            .lineLimit(1).truncationMode(.middle).frame(width: 150, alignment: .leading)
+                        Slider(value: Binding(get: { row.limit }, set: { mixer.adjust(row.id, limit: $0) }), in: 0...1)
+                            .accessibilityLabel(Text(row.name + "最大音量"))
+                            .disabled(!row.enabled)
+                        Text("\(Int((row.limit * 100).rounded()))%")
+                            .font(.system(size: 15, weight: .medium))
+                            .frame(width: 48, alignment: .trailing)
+                        Toggle(row.name, isOn: Binding(get: { row.enabled }, set: { _ in mixer.toggle(row.id) }))
+                            .labelsHidden().toggleStyle(SwitchToggleStyle(tint: selectionBlue))
+                    }.frame(height: 37)
+                }
+                HStack {
+                    Text(mixer.notice.isEmpty ? "滑块设置各自的最大音量，音量键统一调节。" : mixer.notice)
+                        .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("校准延迟") { calibration = true }
+                        .buttonStyle(PlainButtonStyle()).foregroundColor(.accentColor)
+                        .disabled(mixer.routes.filter(\.enabled).count < 2)
+                        .popover(isPresented: $calibration) { SpeakerCalibrationView(mixer: mixer) }
+                }.font(.system(size: 13))
+            }
+        }
+    }
+}
+
+private struct SpeakerCalibrationView: View {
+    @ObservedObject var mixer: SpeakerMixer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("校准播放延迟").font(.headline)
+            Text("自动校准会短暂替换当前声音，依次播放测试音。麦克风只在本机测量，不保存录音。")
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button(mixer.measuring ? "停止校准" : "自动校准") {
+                    if mixer.measuring { mixer.cancelCalibration() } else { mixer.calibrate() }
+                }
+                Text(mixer.result).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Text("若听到回声，将先响的扬声器向右调，让它晚一点播放。")
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(mixer.routes.filter(\.enabled)) { row in
+                HStack {
+                    Text(row.name).lineLimit(1).frame(width: 116, alignment: .leading)
+                    Slider(value: Binding(get: { row.delay }, set: { mixer.adjust(row.id, delay: $0) }),
+                           in: -25...25, step: 0.5).accessibilityLabel(Text(row.name + "播放延迟"))
+                    Text(String(format: "%+.1f ms", row.delay)).frame(width: 72)
+                }
+            }
+            Button("重置微调") {
+                for row in mixer.routes where row.enabled { mixer.adjust(row.id, delay: 0) }
+            }
+        }.padding(20).frame(width: 450)
+            .onDisappear { mixer.cancelCalibration() }
     }
 }

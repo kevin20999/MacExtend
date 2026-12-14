@@ -31,7 +31,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     private var linkClock: Timer?
     private var discovered: Set<NWBrowser.Result> = []
     @Published private var reconnectTarget: NearbyReceiver?
-    private var resumeAudio: (receiver: UUID, mode: SpeakerMode)?
     private var failedRoutes = Set<LinkMode>()
     private var switching = false
     private var reconnectAttempts = 0
@@ -63,7 +62,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var awaitingApproval = false
     @Published private(set) var connected = false {
         didSet {
-            if connected != oldValue && !isReceiver { resizeForGuide() }
+            if connected != oldValue && !isReceiver {
+                guideExpanded = false
+                resizeForGuide()
+            }
         }
     }
     @Published private(set) var preparingSpace = false
@@ -228,6 +230,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true
+        mixer.stop()
         linkClock?.invalidate()
         pad?.stop()
         ink?.stop()
@@ -236,15 +239,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         receiver?.stop()
     }
 
-    @Published private(set) var speakerMode = SpeakerMode.local
-    @Published var speakerVolume: Double = 0.75 {
-        didSet { host?.setAudio(speakerMode, volume: Float(speakerVolume)) }
-    }
+    let mixer = SpeakerMixer()
 
-    func chooseSpeaker(_ mode: SpeakerMode) {
-        guard let host, host.canPlayAudio else { return }
-        speakerMode = mode
-        host.setAudio(mode, volume: Float(speakerVolume))
+    @Published private(set) var guideExpanded = false
+
+    func toggleGuide() {
+        guard connected && !isReceiver else { return }
+        guideExpanded.toggle()
+        resizeForGuide()
     }
 
     private var guideResize: (original: NSRect, expanded: NSRect)?
@@ -256,14 +258,19 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
               let visible = window.screen?.visibleFrame else { return }
         let original = window.frame
         if connected {
-            let preferred: CGFloat = (host?.connectionUse == .combined ? 714 : 578) + (host?.canPlayAudio == true ? 104 : 0)
+            let base = previous.flatMap { $0.expanded == original ? $0.original : nil } ?? original
+            let content: CGFloat = guideExpanded ? (host?.connectionUse == .combined ? 714 : 578) : 486
+            let preferred = max(base.height, content + (mixer.routes.isEmpty ? 0 : 234))
             let height = min(preferred, visible.height)
-            guard height > original.height else { return }
-            var frame = original
-            frame.origin.y = max(visible.minY, original.maxY - height)
+            guard height > base.height else {
+                if base != original { window.setFrame(base, display: true) }
+                return
+            }
+            var frame = base
+            frame.origin.y = max(visible.minY, base.maxY - height)
             frame.size.height = height
             window.setFrame(frame, display: true)
-            guideResize = (original, window.frame)
+            guideResize = (base, window.frame)
         } else if let previous, original == previous.expanded {
             // Restore only when the user has not moved or resized the window.
             window.setFrame(window.constrainFrameRect(previous.original, to: window.screen), display: true)
@@ -305,6 +312,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func changeRole() {
+        if isReceiver { mixer.stop() } else { mixer.start() }
+        if !isReceiver, #available(macOS 14.2, *), window.frame.height < 710 {
+            window.setContentSize(NSSize(width: window.frame.width, height: min(710, window.screen?.visibleFrame.height ?? 710)))
+        }
         if isReceiver {
             linkClock?.invalidate()
             reconnectTarget = nil
@@ -456,7 +467,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 // Waiting for an address does not count as a failed connection.
                 if Date() >= discoveryDeadline {
                     reconnectTarget = nil
-                    resumeAudio = nil
                     return
                 }
                 if !routes.isEmpty { failedRoutes.removeAll() }
@@ -512,7 +522,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func connect() {
-        resumeAudio = nil
         startConnection()
     }
 
@@ -559,10 +568,6 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 CGRequestScreenCaptureAccess()
                 return
             }
-            session.onAudioFailure = { [weak self] message in
-                self?.speakerMode = .local
-                self?.show(message)
-            }
             host = session
             launchSession?.publishState("connecting")
             session.onStatus = { [weak self] in self?.show($0) }
@@ -592,11 +597,8 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 self?.reconnectAttempts = 0
                 if let id = self?.selectedReceiver?.wiredID, WiredTrust.read(id.uuidString) != nil {
                     self?.trustedIDs.insert(id)
-                    if let resume = self?.resumeAudio, resume.receiver == id {
-                        self?.chooseSpeaker(resume.mode)
-                    }
                 }
-                self?.resumeAudio = nil
+                self?.mixer.attach(session, id: self?.selectedReceiver?.wiredID, name: self?.selectedReceiver?.name ?? "扩展屏")
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)
                 } else {
@@ -621,12 +623,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                     self.reconnectAttempts += 1
                     self.nextAttempt = Date().addingTimeInterval(0.35)
                 }
-                if wasConnected, let id = self.reconnectTarget?.wiredID, self.speakerMode != .local {
-                    self.resumeAudio = (id, self.speakerMode)
-                } else if self.reconnectTarget == nil {
-                    self.resumeAudio = nil
-                }
-                self.speakerMode = .local
+                self.mixer.attach(nil)
                 self.host = nil
                 self.hostedDisplayID = nil
                 self.sharedInputRequested = false

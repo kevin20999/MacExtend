@@ -9,6 +9,21 @@ enum SpeakerDeliveryTests {
         precondition(SpeakerGain.percent(mode: .remote, trim: 0.34, host: 0) == 34)
         precondition(SpeakerGain.percent(mode: .both, trim: 0, host: 1) == 0)
         print("PASS host mute, relative level and independent remote mode")
+        let sender = SpeakerSender(receiver: nil)
+        var pending = Data()
+        sender.send = { pending = $0 }
+        sender.start()
+        for _ in 0..<4 {
+            precondition(pending.first == SpeakerPacket.ping)
+            let clock = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+            sender.reply(Data([SpeakerPacket.pong]) + pending.dropFirst() + SpeakerPacket.number(clock))
+        }
+        sender.forward(Data(repeating: 3, count: 512), target: AVAudioTime.seconds(forHostTime: mach_absolute_time()) + 1, gain: 19)
+        precondition(pending.first == SpeakerPacket.pcm && pending[1] == 19 && pending.count == 522)
+        sender.stop()
+        sender.forward(Data([1]), target: AVAudioTime.seconds(forHostTime: mach_absolute_time()) + 1, gain: 100)
+        precondition(pending == Data([SpeakerPacket.stop]))
+        print("PASS clock handshake, remote delivery and stop")
         let delivery = SpeakerDelivery()
         let done = DispatchSemaphore(value: 0)
         let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())

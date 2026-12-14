@@ -29,19 +29,24 @@ final class HostSession {
         return false
     }
 
-    func setAudio(_ mode: SpeakerMode, volume: Float) {
-        guard canPlayAudio, mode != .local else {
+    var onAudioReady: (() -> Void)?
+    func forwardAudio(_ data: Data, target: Double, gain: UInt8) {
+        guard !stopped, canPlayAudio else { return }
+        speaker?.forward(data, target: target, gain: gain)
+    }
+
+    func setAudio(_ enabled: Bool) {
+        guard canPlayAudio, enabled else {
             speaker?.stop()
             speaker = nil
             return
         }
         let sender = speaker ?? SpeakerSender(receiver: wiredTarget)
-        sender.volume = volume
-        sender.mode = mode
+        sender.onReady = onAudioReady
         guard speaker == nil else { return }
         speaker = sender
         sender.failure = { [weak self] message in
-            self?.setAudio(.local, volume: 0)
+            self?.setAudio(false)
             self?.onAudioFailure?(message)
         }
         sender.send = { [weak self] data in

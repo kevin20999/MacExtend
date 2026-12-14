@@ -20,7 +20,14 @@ final class SpeakerOutput {
     private var late = 0
     private var packets = 0
 
-    init() throws {
+    init(device: AudioDeviceID? = nil) throws {
+        if var id = device {
+            guard let unit = engine.outputNode.audioUnit,
+                  AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                       kAudioUnitScope_Global, 0, &id, 4) == noErr else {
+                throw ConnectionProblem("无法选择扬声器。")
+            }
+        }
         guard let buffer = MXCreateSpeakerBuffer() else { throw ConnectionProblem("音频缓冲区不足。") }
         ring = buffer
         let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
@@ -64,7 +71,7 @@ final class SpeakerOutput {
 }
 
 @available(macOS 14.2, *)
-private final class SystemSound {
+final class SystemSound {
     private var tap: AudioObjectID = 0
     private var device: AudioObjectID = 0
     private var proc: AudioDeviceIOProcID?
@@ -180,7 +187,10 @@ enum SpeakerPacket {
 // The tap only hands off owned PCM. Keep the local timeline independent of
 // AppKit and serialize all writes to this output's single-producer ring.
 final class SpeakerDelivery {
-    private let queue = DispatchQueue(label: "MacExtend.speaker.delivery", qos: .userInitiated)
+    private let queue: DispatchQueue
+    init(queue: DispatchQueue = DispatchQueue(label: "MacExtend.speaker.delivery", qos: .userInitiated)) {
+        self.queue = queue
+    }
     private var enabled = false
 
     func enable(_ value: Bool) {
@@ -202,7 +212,10 @@ final class HostOutputLevel {
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private var device: AudioObjectID = 0
     private var listeners: [(AudioObjectID, Address, AudioObjectPropertyListenerBlock)] = []
-    private(set) var gain: Float = 0
+    var changed: ((Float) -> Void)?
+    private(set) var gain: Float = 0 {
+        didSet { if gain != oldValue { changed?(gain) } }
+    }
 
     private func read(_ id: AudioObjectID, _ address: Address, _ initial: UInt32) -> UInt32? {
         var key = address, result = initial
@@ -272,30 +285,25 @@ enum SpeakerGain {
 }
 
 final class SpeakerSender {
-    private let delay: Double = 0.085
     private let remoteTrim: Double
-    private var lastBlock: Double?
-    private var capture: AnyObject?
-
     init(receiver: UUID?) {
-        // Optional acoustic calibration in milliseconds for this speaker pair.
         let milliseconds = receiver.map {
             UserDefaults.standard.double(forKey: "SpeakerTrimMs." + $0.uuidString)
         } ?? 0
         remoteTrim = max(-10, min(10, milliseconds)) / 1000
     }
 
-    private var local: SpeakerOutput?
     private var timer: Timer?
     private var lastReply = nowSeconds()
     private var offset: Double?
     private var clockSamples: [(rtt: Double, offset: Double)] = []
     private var replies = 0
-    private let delivery = SpeakerDelivery()
-    var mode: SpeakerMode = .both {
-        didSet { delivery.enable(mode == .both) }
+    private var ready = false
+    var onReady: (() -> Void)?
+    func forward(_ data: Data, target: Double, gain: UInt8) {
+        guard ready, let offset, target + remoteTrim > nowSeconds() else { return }
+        send?(SpeakerPacket.audio(data, time: target + offset + remoteTrim, gain: gain))
     }
-    var volume: Float = 0.75
     var send: ((Data) -> Void)?
     var failure: ((String) -> Void)?
 
@@ -305,10 +313,6 @@ final class SpeakerSender {
     }
 
     private func ping() {
-        if let lastBlock, (nowSeconds() - lastBlock > 2 || local?.running != true) {
-            failure?("音频设备已停止，已恢复主机播放。")
-            return
-        }
         if nowSeconds() - lastReply > 3 {
             failure?("声音同步超时，已恢复主机播放。")
             return
@@ -328,59 +332,21 @@ final class SpeakerSender {
         clockSamples.append((rtt, estimate))
         if clockSamples.count > 12 { clockSamples.removeFirst() }
         guard let best = clockSamples.min(by: { $0.rtt < $1.rtt }) else { return }
-        if let previous = offset, capture != nil {
+        if let previous = offset, ready {
             offset = previous + min(0.00005, max(-0.00005, best.offset - previous))
         } else {
             offset = best.offset
         }
         replies += 1
         if replies < 4 { ping(); return }
-        guard capture == nil, #available(macOS 14.2, *) else { return }
-        do {
-            let level = HostOutputLevel()
-            level.refresh()
-            let output = try SpeakerOutput()
-            local = output
-            delivery.enable(mode == .both)
-            let tap = SystemSound()
-            capture = tap
-            let consume: (Data, Double) -> Void = { [weak self, weak output, delivery, delay] data, timestamp in
-                guard data.count <= 65536 else { return }
-                let target = timestamp + delay
-                delivery.submit(data, target: target) { [weak output] pcm, time in
-                    output?.enqueue(pcm, at: time, volume: 1)
-                }
-                // Cipher sequence and network backpressure belong to the main queue.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let offset = self.offset, self.capture != nil else { return }
-                    let now = nowSeconds()
-                    self.lastBlock = now
-                    let remoteTime = target + offset + self.remoteTrim
-                    guard target + self.remoteTrim > now else { return }
-                    let gain = SpeakerGain.percent(mode: self.mode, trim: self.volume, host: level.gain)
-                    self.send?(SpeakerPacket.audio(data, time: remoteTime, gain: gain))
-                }
-            }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                do {
-                    try tap.start(consume)
-                    DispatchQueue.main.async { [weak self] in self?.lastBlock = nowSeconds() }
-                } catch {
-                    DispatchQueue.main.async { [weak self] in self?.failure?(error.localizedDescription) }
-                }
-            }
-            audioLog.notice("clock RTT ms=\(best.rtt * 1000)")
-        } catch { failure?(error.localizedDescription) }
+        guard !ready else { return }
+        ready = true
+        onReady?()
     }
 
     func stop() {
         timer?.invalidate()
-        let old = capture
-        capture = nil
-        DispatchQueue.global().async { withExtendedLifetime(old) {} }
-        delivery.enable(false)
-        local?.stop()
-        local = nil
+        ready = false
         send?(Data([SpeakerPacket.stop]))
     }
 }
