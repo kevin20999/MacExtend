@@ -8,6 +8,16 @@ import Network
             NearbyReceiver(name: "Mac", address: .loopback, port: 1234, mode: link,
                            wiredID: key ?? id, supportsSharedInput: true)
         }
+        let address = LocalAddress(interface: "bridge0", ip: .loopback)
+        for mode in LinkMode.priority + [.automatic, .localNetwork] {
+            let record = NearbyReceiver.record(address: address, port: 1234, mode: mode)
+            let legacy = NearbyReceiver(name: "Mac", address: .loopback, port: 1234,
+                                        mode: mode, wiredID: id, supportsAudio: true)
+            precondition((record["speaker-v1"] == "1") == (mode == .thunderbolt))
+            precondition(legacy.supportsAudio == (mode == .thunderbolt))
+            precondition(!device(mode).supportsAudio)
+        }
+        print("PASS Thunderbolt-only audio discovery and older receiver compatibility")
         let wifi = device(.wifi), usb = device(.usb), tb = device(.thunderbolt)
         let other = device(.thunderbolt, UUID()), lan = device(.localNetwork)
         let all = [wifi, other, usb, tb, lan]

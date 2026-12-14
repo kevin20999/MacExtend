@@ -232,7 +232,10 @@ struct ConnectionPanel: View {
                 .frame(maxHeight: .infinity)
             } else if app.connected {
                 ScrollView {
-                    modes.padding(.vertical, 8)
+                    VStack(spacing: 18) {
+                        modes
+                        if app.host?.canPlayAudio == true { speakerOptions }
+                    }.padding(.vertical, 8)
                 }
             } else {
                 modes.padding(.top, 8)
@@ -280,6 +283,48 @@ struct ConnectionPanel: View {
         }
         .font(.system(size: 18, weight: .medium))
         .padding(.top, 16)
+    }
+
+    private var speakerOptions: some View {
+        VStack(spacing: 18) {
+            HStack(spacing: 0) {
+                Text("声音播放").frame(width: 96, alignment: .leading)
+                HStack(spacing: 2) {
+                    ForEach(SpeakerMode.allCases, id: \.self) { option in
+                        let selected = option == app.speakerMode
+                        Button(action: { app.chooseSpeaker(option) }) {
+                            HStack(spacing: 7) {
+                                if selected { Image(systemName: "speaker.wave.2.fill") }
+                                Text(option.rawValue)
+                            }
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(selected ? .white : Color.primary.opacity(0.75))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 34)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(selected ? selectionBlue : .clear))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(OptionStyle())
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.075)))
+            }
+            if app.speakerMode != .local {
+                HStack(spacing: 14) {
+                    Text("扩展屏音量").frame(width: 96, alignment: .leading)
+                    Image(systemName: "speaker.fill").font(.system(size: 14))
+                    Slider(value: $app.speakerVolume, in: 0...1).accessibilityLabel("扩展屏音量")
+                        .help(app.speakerMode == .both ? "跟随主机音量和静音。此处调节扩展屏相对音量。" : "单独调节扩展屏音量。")
+                    Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
+                    Text("\(Int((app.speakerVolume * 100).rounded()))%")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 46, alignment: .trailing)
+                }
+            }
+        }
+        .font(.system(size: 18, weight: .medium))
     }
 
     private var modes: some View {

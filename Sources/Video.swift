@@ -215,6 +215,16 @@ final class VideoEncoder {
         guard (1...3_900_000).contains(length) else {
             throw ConnectionProblem("视频帧大小无效。")
         }
+        // Append contiguous encoder output directly, avoiding a zero-fill
+        // of the full payload. Fragmented blocks still use CoreMedia's copy.
+        var source: UnsafeMutablePointer<Int8>?
+        var contiguous = 0
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                                        totalLengthOut: nil, dataPointerOut: &source) == noErr,
+           let source, contiguous == length {
+            packet.append(UnsafeRawPointer(source).assumingMemoryBound(to: UInt8.self), count: length)
+            return packet
+        }
         let offset = packet.count
         packet.count += length
         let status = packet.withUnsafeMutableBytes { bytes in

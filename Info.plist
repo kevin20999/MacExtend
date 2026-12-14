@@ -33,6 +33,8 @@
         <string>_macextend._tcp</string>
         <string>_mxpad._tcp</string>
     </array>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>开启扩展屏声音播放时，将这台 Mac 的系统声音发送给已配对的 Mac。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过雷雳网桥或局域网，将扩展桌面发送到你的另一台 Mac。</string>
 </dict>

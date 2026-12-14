@@ -20,6 +20,41 @@ final class HostSession {
 
     let connectionUse: ConnectionUse
     private var isPad = false
+    private var peerAudio = false
+    private var speaker: SpeakerSender?
+    private var queuedAudio = 0
+    var onAudioFailure: ((String) -> Void)?
+    var canPlayAudio: Bool {
+        if #available(macOS 14.2, *) { return link.allowsSpeakerSync && trustedConnection && peerAudio && deliveredFirstFrame }
+        return false
+    }
+
+    func setAudio(_ mode: SpeakerMode, volume: Float) {
+        guard canPlayAudio, mode != .local else {
+            speaker?.stop()
+            speaker = nil
+            return
+        }
+        let sender = speaker ?? SpeakerSender(receiver: wiredTarget)
+        sender.volume = volume
+        sender.mode = mode
+        guard speaker == nil else { return }
+        speaker = sender
+        sender.failure = { [weak self] message in
+            self?.setAudio(.local, volume: 0)
+            self?.onAudioFailure?(message)
+        }
+        sender.send = { [weak self] data in
+            guard let self, !self.stopped else { return }
+            if data.first == SpeakerPacket.pcm && self.queuedAudio >= 12 { return }
+            do {
+                guard let packet = try self.cipher?.seal(data) else { return }
+                self.queuedAudio += 1
+                self.wire.send(packet) { [weak self] in self?.queuedAudio -= 1 }
+            } catch { self.stop(error.localizedDescription) }
+        }
+        sender.start()
+    }
     var padTap: ((UInt16, UInt16) -> Void)?
     private let code: PairingCode?
     private let wiredTarget: UUID?
@@ -85,6 +120,7 @@ final class HostSession {
 
     init(nearby: NearbyReceiver, local: LocalAddress, connectionUse: ConnectionUse = .display) throws {
         self.code = nil
+        peerAudio = nearby.supportsAudio
         self.link = nearby.mode
         self.connectionUse = connectionUse
         self.version = 3
@@ -168,6 +204,8 @@ final class HostSession {
     func stop(_ reason: String = "扩展屏已断开。") {
         guard !stopped else { return }
         stopped = true
+        speaker?.stop()
+        speaker = nil
         timer?.invalidate()
         pointer?.stop()
         pointer = nil
@@ -210,6 +248,10 @@ final class HostSession {
                 try authenticate(data)
             } else {
                 let plaintext = try cipher?.open(data)
+                if canPlayAudio, let plaintext, plaintext.first == SpeakerPacket.pong {
+                    speaker?.reply(plaintext)
+                    return
+                }
                 if isPad, deliveredFirstFrame, let p = plaintext, p.count == 5, p.first == 20 {
                     padTap?(UInt16(p[1]) << 8 | UInt16(p[2]), UInt16(p[3]) << 8 | UInt16(p[4]))
                     return
@@ -421,6 +463,7 @@ final class HostSession {
 }
 
 final class ReceiverSession {
+    private let speakers = SpeakerReceiver()
     private enum NumericStage {
         case reveal(NumericExchange, Data)
         case waitingForHost
@@ -482,7 +525,9 @@ final class ReceiverSession {
         if requestedMode == .automatic {
             refreshLinks()
             watcher = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-                self?.refreshLinks()
+                self?.linkScan.refresh { [weak self] snapshot in
+                    self?.refreshLinks(snapshot)
+                }
             }
         } else {
             guard let address else { throw ConnectionProblem("等待网络接口。") }
@@ -490,10 +535,12 @@ final class ReceiverSession {
         }
     }
 
-    private func refreshLinks() {
+    private let linkScan = LinkScan()
+
+    private func refreshLinks(_ snapshot: [LinkMode: [LocalAddress]]? = nil) {
         guard !stopped else { return }
         for link in LinkMode.priority {
-            let next = LocalAddress.available(for: link).first
+            let next = (snapshot?[link] ?? LocalAddress.available(for: link)).first
             guard bound[link] != next else { continue }
             if mode == link && peer != nil { releasePeer("连接方式已变化，等待主机。") }
             listeners.removeValue(forKey: link)?.cancel()
@@ -579,6 +626,7 @@ final class ReceiverSession {
     func stop(_ message: String = "接收已停止。") {
         guard !stopped else { return }
         stopped = true
+        speakers.stop()
         stopSharedInput(resumeVideo: false)
         watcher?.invalidate()
         usb = nil
@@ -669,6 +717,15 @@ final class ReceiverSession {
             deliverMove()
             if plaintext.first == SharedInputProtocol.request || plaintext.first == SharedInputProtocol.event {
                 try receiveSharedInput(plaintext, from: peer)
+                return
+            }
+            if trustedConnection, receivedFirstFrame, let tag = plaintext.first,
+               tag == SpeakerPacket.ping || tag == SpeakerPacket.pcm || tag == SpeakerPacket.stop {
+                // Ignore audio from older peers on other links without dropping video.
+                guard mode.allowsSpeakerSync else { return }
+                if let response = speakers.receive(plaintext), let packet = try cipher?.seal(response) {
+                    peer.send(packet)
+                }
                 return
             }
             if plaintext.first == desktopSlideTag {
@@ -830,6 +887,7 @@ final class ReceiverSession {
     }
 
     private func releasePeer(_ reason: String) {
+        speakers.stop()
         peer?.close()
         peer = nil
         stopSharedInput(resumeVideo: false)

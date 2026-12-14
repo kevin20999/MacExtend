@@ -25,6 +25,7 @@ enum LinkMode: String {
 
     static let priority: [LinkMode] = [.thunderbolt, .usb, .wifi]
     var isCable: Bool { self == .usb || self == .thunderbolt }
+    var allowsSpeakerSync: Bool { self == .thunderbolt }
     var supportsTrustedInput: Bool { self == .thunderbolt || self == .usb || self == .wifi }
 
     func pairedSecret(_ saved: Data?) -> Data? {
@@ -34,6 +35,25 @@ enum LinkMode: String {
         let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: saved),
             info: Data((self == .usb ? "MacExtend USB NCM v1" : "MacExtend paired Wi-Fi v1").utf8), outputByteCount: 32)
         return key.withUnsafeBytes { Data($0) }
+    }
+}
+
+// SystemConfiguration and IOKit calls can block the main queue for longer
+// than an audio packet's playback deadline. Coalesce polls while scanning.
+final class LinkScan {
+    private var busy = false
+
+    func refresh(_ completion: @escaping ([LinkMode: [LocalAddress]]) -> Void) {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .utility).async {
+            let links = LinkMode.priority + [.localNetwork]
+            let snapshot = Dictionary(uniqueKeysWithValues: links.map { ($0, LocalAddress.available(for: $0)) })
+            DispatchQueue.main.async {
+                self.busy = false
+                completion(snapshot)
+            }
+        }
     }
 }
 
@@ -76,7 +96,7 @@ struct LocalAddress: Equatable {
         if mode == .automatic {
             return LinkMode.priority.flatMap { available(for: $0) }
         }
-        let bridgeNames = thunderboltInterfaces()
+        let bridgeNames = mode == .thunderbolt || mode == .localNetwork ? thunderboltInterfaces() : []
         let networkInterfaces = mode == .wifi ? (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []) : []
         let wireless = networkInterfaces.compactMap { interface -> String? in
             guard SCNetworkInterfaceGetInterfaceType(interface) == kSCNetworkInterfaceTypeIEEE80211 else { return nil }

@@ -31,9 +31,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     private var linkClock: Timer?
     private var discovered: Set<NWBrowser.Result> = []
     @Published private var reconnectTarget: NearbyReceiver?
+    private var resumeAudio: (receiver: UUID, mode: SpeakerMode)?
     private var failedRoutes = Set<LinkMode>()
     private var switching = false
     private var reconnectAttempts = 0
+    private var discoveryDeadline = Date.distantPast
     private var nextAttempt = Date.distantPast
     private var explicitDisconnect = false
     private var closing = false
@@ -234,6 +236,17 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         receiver?.stop()
     }
 
+    @Published private(set) var speakerMode = SpeakerMode.local
+    @Published var speakerVolume: Double = 0.75 {
+        didSet { host?.setAudio(speakerMode, volume: Float(speakerVolume)) }
+    }
+
+    func chooseSpeaker(_ mode: SpeakerMode) {
+        guard let host, host.canPlayAudio else { return }
+        speakerMode = mode
+        host.setAudio(mode, volume: Float(speakerVolume))
+    }
+
     private var guideResize: (original: NSRect, expanded: NSRect)?
 
     private func resizeForGuide() {
@@ -243,7 +256,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
               let visible = window.screen?.visibleFrame else { return }
         let original = window.frame
         if connected {
-            let preferred: CGFloat = host?.connectionUse == .combined ? 714 : 578
+            let preferred: CGFloat = (host?.connectionUse == .combined ? 714 : 578) + (host?.canPlayAudio == true ? 104 : 0)
             let height = min(preferred, visible.height)
             guard height > original.height else { return }
             var frame = original
@@ -393,12 +406,18 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         host.stop("正在切换到" + target.mode.label + "…")
     }
 
+    private let linkScan = LinkScan()
+
     private func updateNearbyDevices(_ results: Set<NWBrowser.Result>) {
-        guard !closing else { return }
         discovered = results
-        let devices = results.compactMap(NearbyReceiver.init(result:))
-        var available = [LinkMode: [LocalAddress]]()
-        for mode in Set(devices.map(\.mode)).union([.usb, .thunderbolt]) { available[mode] = LocalAddress.available(for: mode) }
+        linkScan.refresh { [weak self] available in
+            self?.applyNearbyDevices(available)
+        }
+    }
+
+    private func applyNearbyDevices(_ available: [LinkMode: [LocalAddress]]) {
+        guard !closing, !isReceiver, browser != nil else { return }
+        let devices = discovered.compactMap(NearbyReceiver.init(result:))
         let choices = devices.filter { item in
             available[item.mode]?.contains { $0.ip != item.address && $0.sharesSubnet(with: item.address) } == true
         }.sorted { $0.mode.preferenceRank == $1.mode.preferenceRank
@@ -433,15 +452,20 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             failedRoutes.formIntersection(routes.map(\.mode))
             guard let next = target.preferred(in: choices, policy: linkPreference, excluding: failedRoutes),
                   let id = next.wiredID, trustedIDs.contains(id) else {
-                if reconnectAttempts >= 4 { reconnectTarget = nil; return }
+                // DHCP and Bonjour can outlast several polls after a cable swap.
+                // Waiting for an address does not count as a failed connection.
+                if Date() >= discoveryDeadline {
+                    reconnectTarget = nil
+                    resumeAudio = nil
+                    return
+                }
                 if !routes.isEmpty { failedRoutes.removeAll() }
-                reconnectAttempts += 1
                 nextAttempt = Date().addingTimeInterval(1.5)
                 return
             }
             reconnectTarget = nil
             selectedReceiver = next
-            connect()
+            startConnection()
             return
         }
         let target = selectedReceiver.flatMap { $0.routes(in: choices).first } ?? choices.first
@@ -488,6 +512,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func connect() {
+        resumeAudio = nil
+        startConnection()
+    }
+
+    private func startConnection() {
         if enteringDigits, let host {
             host.submitNumericCode(input.trimmingCharacters(in: .whitespacesAndNewlines))
             return
@@ -530,6 +559,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 CGRequestScreenCaptureAccess()
                 return
             }
+            session.onAudioFailure = { [weak self] message in
+                self?.speakerMode = .local
+                self?.show(message)
+            }
             host = session
             launchSession?.publishState("connecting")
             session.onStatus = { [weak self] in self?.show($0) }
@@ -559,7 +592,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 self?.reconnectAttempts = 0
                 if let id = self?.selectedReceiver?.wiredID, WiredTrust.read(id.uuidString) != nil {
                     self?.trustedIDs.insert(id)
+                    if let resume = self?.resumeAudio, resume.receiver == id {
+                        self?.chooseSpeaker(resume.mode)
+                    }
                 }
+                self?.resumeAudio = nil
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)
                 } else {
@@ -580,9 +617,16 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                         self.failedRoutes.insert(current.mode)
                         self.reconnectTarget = current
                     }
+                    self.discoveryDeadline = Date().addingTimeInterval(35)
                     self.reconnectAttempts += 1
                     self.nextAttempt = Date().addingTimeInterval(0.35)
                 }
+                if wasConnected, let id = self.reconnectTarget?.wiredID, self.speakerMode != .local {
+                    self.resumeAudio = (id, self.speakerMode)
+                } else if self.reconnectTarget == nil {
+                    self.resumeAudio = nil
+                }
+                self.speakerMode = .local
                 self.host = nil
                 self.hostedDisplayID = nil
                 self.sharedInputRequested = false
