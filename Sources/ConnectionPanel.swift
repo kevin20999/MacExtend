@@ -286,7 +286,11 @@ struct ConnectionPanel: View {
     }
 
     private var speakerOptions: some View {
-        VStack(spacing: 18) {
+        let followsHost = app.speakerMode == .both
+        let label = followsHost ? "扩展屏最大音量" : "扩展屏音量"
+        let percent = Int((app.speakerVolume * 100).rounded())
+        let hint = "跟随主机音量变化，最高不超过 \(percent)%。"
+        return VStack(alignment: .leading, spacing: followsHost ? 10 : 18) {
             HStack(spacing: 0) {
                 Text("声音播放").frame(width: 96, alignment: .leading)
                 HStack(spacing: 2) {
@@ -313,14 +317,19 @@ struct ConnectionPanel: View {
             }
             if app.speakerMode != .local {
                 HStack(spacing: 14) {
-                    Text("扩展屏音量").frame(width: 96, alignment: .leading)
+                    Text(label).fixedSize(horizontal: true, vertical: false)
                     Image(systemName: "speaker.fill").font(.system(size: 14))
-                    Slider(value: $app.speakerVolume, in: 0...1).accessibilityLabel("扩展屏音量")
-                        .help(app.speakerMode == .both ? "跟随主机音量和静音。此处调节扩展屏相对音量。" : "单独调节扩展屏音量。")
+                    Slider(value: $app.speakerVolume, in: 0...1).accessibilityLabel(Text(label))
+                        .help(followsHost ? hint : "单独调节扩展屏音量。")
                     Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
-                    Text("\(Int((app.speakerVolume * 100).rounded()))%")
+                    Text("\(percent)%")
                         .font(.system(size: 16, weight: .medium))
                         .frame(width: 46, alignment: .trailing)
+                }
+                if followsHost {
+                    Text(hint)
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
                 }
             }
         }
