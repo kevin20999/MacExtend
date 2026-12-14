@@ -70,6 +70,7 @@ struct NearbyReceiver: Equatable {
     let supportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
     let supportsCompactMove: Bool
+    let supportsBrightness: Bool
     let supportsAudio: Bool
     let supportsResumeFrame: Bool
 
@@ -87,6 +88,7 @@ struct NearbyReceiver: Equatable {
             record["desktop-slide"] = "1"
             record["compact-move"] = "1"
             if mode.allowsSpeakerSync { record["speaker-v1"] = "1" }
+            if PanelBacklight.read() != nil { record["backlight-v1"] = "1" }
             record["resume-frame"] = "1"
         }
         return record
@@ -95,7 +97,7 @@ struct NearbyReceiver: Equatable {
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
          wiredID: UUID? = nil, supportsSharedInput: Bool = false,
          supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false,
-         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false) {
+         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false) {
         self.name = name
         self.address = address
         self.port = port
@@ -104,6 +106,7 @@ struct NearbyReceiver: Equatable {
         self.supportsSharedInput = self.wiredID != nil && supportsSharedInput
         self.supportsCompactMove = self.supportsSharedInput && supportsCompactMove
         self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
+        self.supportsBrightness = self.wiredID != nil && supportsBrightness
         self.supportsAudio = mode.allowsSpeakerSync && self.wiredID != nil && supportsAudio
         self.supportsResumeFrame = self.supportsPersistentVideo && supportsResumeFrame
         self.supportsDesktopSlide = self.supportsPersistentVideo && supportsDesktopSlide
@@ -130,7 +133,8 @@ struct NearbyReceiver: Equatable {
                   supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"),
                   supportsCompactMove: record.getEntry(for: "compact-move") == .string("1"),
                   supportsResumeFrame: record.getEntry(for: "resume-frame") == .string("1"),
-                  supportsAudio: record.getEntry(for: "speaker-v1") == .string("1"))
+                  supportsAudio: record.getEntry(for: "speaker-v1") == .string("1"),
+                  supportsBrightness: record.getEntry(for: "backlight-v1") == .string("1"))
     }
 }
 #endif

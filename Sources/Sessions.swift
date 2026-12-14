@@ -21,6 +21,8 @@ final class HostSession {
     let connectionUse: ConnectionUse
     private var isPad = false
     private var peerAudio = false
+    private var brightnessKeys: BrightnessKeys?
+    private var brightnessDisplay: CGDirectDisplayID?
     private var speaker: SpeakerSender?
     private var queuedAudio = 0
     var onAudioFailure: ((String) -> Void)?
@@ -212,6 +214,7 @@ final class HostSession {
     func stop(_ reason: String = "扩展屏已断开。") {
         guard !stopped else { return }
         stopped = true
+        brightnessKeys = nil
         speaker?.stop()
         speaker = nil
         timer?.invalidate()
@@ -280,6 +283,7 @@ final class HostSession {
                 if !deliveredFirstFrame, let size {
                     deliveredFirstFrame = true
                     onVideo?(size)
+                    enableBrightnessIfReady()
                 }
             }
         } catch {
@@ -384,7 +388,9 @@ final class HostSession {
         self.source = source
         source.onDisplay = { [weak self] displayID in
             guard let self else { return }
+            self.brightnessDisplay = displayID
             self.onDisplay?(displayID, size)
+            self.enableBrightnessIfReady()
             if self.useSeparatePointer {
                 let pointer = PointerPublisher(displayID: displayID) { [weak self] update, processed in
                     self?.sendPointer(update, processed: processed)
@@ -398,6 +404,20 @@ final class HostSession {
         source.onError = { [weak self] in self?.stop($0) }
         onStatus?("正在创建扩展桌面…")
         try source.start()
+    }
+
+    // ScreenCaptureKit can deliver a frame before its start completion callback.
+    private func enableBrightnessIfReady() {
+        guard !stopped, deliveredFirstFrame, trustedConnection, filePeer?.supportsBrightness == true,
+              let display = brightnessDisplay, brightnessKeys == nil else { return }
+        guard CGPreflightPostEventAccess() || CGRequestPostEventAccess() else {
+            onStatus?("请在「隐私与安全性 → 辅助功能」允许 Mac 扩展屏，重新连接后即可调节亮度。")
+            return
+        }
+        brightnessKeys = BrightnessKeys(display: display) { [weak self] step in
+            self?.sendSharedInputPacket(Data([PanelBacklight.tag, step]))
+        }
+        if brightnessKeys == nil { onStatus?("亮度键未启用，请检查辅助功能权限后重连。") }
     }
 
     private func sendFrame(_ data: Data) {
@@ -723,6 +743,12 @@ final class ReceiverSession {
                 return
             }
             deliverMove()
+            if plaintext.first == PanelBacklight.tag {
+                if trustedConnection, mode.supportsTrustedInput, receivedFirstFrame {
+                    PanelBacklight.adjust(plaintext)
+                }
+                return
+            }
             if plaintext.first == SharedInputProtocol.request || plaintext.first == SharedInputProtocol.event {
                 try receiveSharedInput(plaintext, from: peer)
                 return
