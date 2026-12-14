@@ -235,6 +235,10 @@ struct ConnectionPanel: View {
                     VStack(spacing: 18) {
                         modes
                         SpeakerControls(mixer: app.mixer)
+                        if let device = app.fileDevice, device.mode == .thunderbolt || device.mode == .wifi {
+                            FileSharingRow(files: app.files, device: device, authenticated: app.verifiedFileDevice)
+                                .id(device.endpointLabel)
+                        }
                     }.padding(.vertical, 8)
                 }
             }
@@ -451,6 +455,7 @@ struct ConnectionPanel: View {
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ShareSetup()
             HStack(spacing: 14) {
                 if app.awaitingApproval {
                     Button("拒绝", action: app.declineConnection)

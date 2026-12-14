@@ -240,6 +240,13 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     let mixer = SpeakerMixer()
+    let files = FileSharing()
+    var fileDevice: NearbyReceiver? {
+        guard !useDirectCode, let selectedReceiver else { return nil }
+        if connected { return host?.verifiedFilePeer ?? selectedReceiver }
+        return selectedReceiver.routes(in: nearbyChoices).first { $0.mode == .thunderbolt || $0.mode == .wifi }
+    }
+    var verifiedFileDevice: Bool { connected && host?.verifiedFilePeer != nil }
 
     @Published private(set) var guideExpanded = false
 
@@ -260,7 +267,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         if connected {
             let base = previous.flatMap { $0.expanded == original ? $0.original : nil } ?? original
             let content: CGFloat = guideExpanded ? (host?.connectionUse == .combined ? 714 : 578) : 486
-            let preferred = max(base.height, content + (mixer.routes.isEmpty ? 0 : 234))
+            let preferred = max(base.height, content + 76 + (mixer.routes.isEmpty ? 0 : 234))
             let height = min(preferred, visible.height)
             guard height > base.height else {
                 if base != original { window.setFrame(base, display: true) }
@@ -598,6 +605,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 if let id = self?.selectedReceiver?.wiredID, WiredTrust.read(id.uuidString) != nil {
                     self?.trustedIDs.insert(id)
                 }
+                if let peer = session?.verifiedFilePeer { self?.files.connected(peer, authenticated: peer.wiredID) }
                 self?.mixer.attach(session, id: self?.selectedReceiver?.wiredID, name: self?.selectedReceiver?.name ?? "扩展屏")
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)

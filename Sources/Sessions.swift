@@ -70,6 +70,8 @@ final class HostSession {
     private let peerSupportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
     private var trustedConnection = false
+    private var filePeer: NearbyReceiver?
+    var verifiedFilePeer: NearbyReceiver? { trustedConnection ? filePeer : nil }
     private var sharedInputActive = false
     private let sharedInputEncoder = JSONEncoder()
     var canShareInput: Bool {
@@ -125,6 +127,7 @@ final class HostSession {
 
     init(nearby: NearbyReceiver, local: LocalAddress, connectionUse: ConnectionUse = .display) throws {
         self.code = nil
+        filePeer = nearby
         peerAudio = nearby.supportsAudio
         self.link = nearby.mode
         self.connectionUse = connectionUse
