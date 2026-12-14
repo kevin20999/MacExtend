@@ -25,9 +25,36 @@ enum PanelBacklight {
         min(1, max(0, current + (direction == 1 ? 1 : -1) / 16))
     }
 
+    // Let macOS register a user brightness adjustment. A direct write alone
+    // can be reversed by the ambient-light controller within seconds.
+    static func nativeKey(direction: UInt8, onlyPanel: Bool) -> Int? {
+        guard onlyPanel, direction <= 1 else { return nil }
+        return direction == 1 ? 2 : 3
+    }
+
+    private static func postKey(_ step: UInt8, display: CGDirectDisplayID) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success,
+              let code = nativeKey(direction: step, onlyPanel: count == 1 && CGMainDisplayID() == display),
+              CGPreflightPostEventAccess() else { return false }
+        func make(_ state: Int) -> CGEvent? {
+            NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state)),
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                context: nil, subtype: 8, data1: code << 16 | state, data2: -1)?.cgEvent
+        }
+        guard let down = make(0xa00), let up = make(0xb00) else { return false }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
     static func adjust(_ packet: Data) {
         guard packet.count == 2, packet.first == tag, let step = packet.last, step <= 1,
               let (id, level) = read() else { return }
+        let posted = postKey(step, display: id)
+        NSLog("MacExtend backlight native=%d direction=%d", posted ? 1 : 0, Int(step))
+        if posted { return }
         if set?(id, target(level, direction: step)) != 0 {
             NSLog("MacExtend: built-in backlight adjustment failed")
         }

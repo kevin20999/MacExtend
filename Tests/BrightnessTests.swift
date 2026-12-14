@@ -2,6 +2,10 @@ import AppKit
 
 @main enum BrightnessTests {
     static func main() {
+        precondition(PanelBacklight.nativeKey(direction: 0, onlyPanel: true) == 3)
+        precondition(PanelBacklight.nativeKey(direction: 1, onlyPanel: true) == 2)
+        precondition(PanelBacklight.nativeKey(direction: 2, onlyPanel: true) == nil)
+        precondition(PanelBacklight.nativeKey(direction: 0, onlyPanel: false) == nil)
         var press = BrightnessPress()
         for (code, expected) in [(144, 2), (145, 3), (120, 0), (122, 0), (0, 0)] {
             for down in [true, false] {
