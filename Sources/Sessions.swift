@@ -73,6 +73,12 @@ final class HostSession {
     let supportsDesktopSlide: Bool
     private var trustedConnection = false
     private var filePeer: NearbyReceiver?
+    var onDisks: (([String: Bool]) -> Void)?
+    func watchDisks(_ names: [String]) {
+        guard !stopped, verifiedFilePeer?.supportsDiskSync == true,
+              let payload = try? JSONEncoder().encode(names), payload.count <= 16384 else { return }
+        sendSharedInputPacket(Data([36]) + payload)
+    }
     var verifiedFilePeer: NearbyReceiver? { trustedConnection ? filePeer : nil }
     private var sharedInputActive = false
     private let sharedInputEncoder = JSONEncoder()
@@ -259,6 +265,12 @@ final class HostSession {
                 try authenticate(data)
             } else {
                 let plaintext = try cipher?.open(data)
+                if let plaintext, plaintext.first == 37, verifiedFilePeer?.supportsDiskSync == true {
+                    if plaintext.count <= 32768, let state = try? JSONDecoder().decode([String: Bool].self, from: plaintext.dropFirst()) {
+                        onDisks?(state)
+                    }
+                    return
+                }
                 if canPlayAudio, let plaintext, plaintext.first == SpeakerPacket.pong {
                     speaker?.reply(plaintext)
                     return
@@ -491,6 +503,7 @@ final class HostSession {
 }
 
 final class ReceiverSession {
+    private var diskWatch: DiskWatch?
     private let speakers = SpeakerReceiver()
     private enum NumericStage {
         case reveal(NumericExchange, Data)
@@ -662,6 +675,7 @@ final class ReceiverSession {
         listeners.removeAll()
         bound.removeAll()
         peer?.close()
+        diskWatch = nil
         peer = nil
         onStop?(message)
     }
@@ -743,6 +757,21 @@ final class ReceiverSession {
                 return
             }
             deliverMove()
+            if plaintext.first == 36 {
+                guard trustedConnection, receivedFirstFrame, mode == .wifi || mode == .thunderbolt,
+                      plaintext.count <= 16385,
+                      let names = try? JSONDecoder().decode([String].self, from: plaintext.dropFirst()) else { return }
+                diskWatch = nil
+                if !names.isEmpty {
+                    diskWatch = DiskWatch(names: Set(names)) { [weak self, weak peer] state in
+                        guard let self, let peer, self.peer === peer,
+                              let payload = try? JSONEncoder().encode(state),
+                              let packet = try? self.cipher?.seal(Data([37]) + payload) else { return }
+                        peer.send(packet)
+                    }
+                }
+                return
+            }
             if plaintext.first == PanelBacklight.tag {
                 if trustedConnection, mode.supportsTrustedInput, receivedFirstFrame {
                     PanelBacklight.adjust(plaintext)
@@ -923,6 +952,7 @@ final class ReceiverSession {
     private func releasePeer(_ reason: String) {
         speakers.stop()
         peer?.close()
+        diskWatch = nil
         peer = nil
         stopSharedInput(resumeVideo: false)
         cipher = nil

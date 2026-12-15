@@ -605,7 +605,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 if let id = self?.selectedReceiver?.wiredID, WiredTrust.read(id.uuidString) != nil {
                     self?.trustedIDs.insert(id)
                 }
-                if let peer = session?.verifiedFilePeer { self?.files.connected(peer, authenticated: peer.wiredID) }
+                if let session, let peer = session.verifiedFilePeer {
+                    session.onDisks = { [weak self] in self?.files.receiveDisks($0) }
+                    self?.files.connected(peer, authenticated: peer.wiredID) { [weak session] in session?.watchDisks($0) }
+                }
                 self?.mixer.attach(session, id: self?.selectedReceiver?.wiredID, name: self?.selectedReceiver?.name ?? "扩展屏")
                 if available, let session {
                     self?.prepareCombinedDesktopSpace(for: session)
@@ -616,6 +619,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             session.onStop = { [weak self] reason in
                 guard let self else { return }
+                self.files.disconnected()
                 let wasConnected = self.connected
                 let requestedSwitch = self.switching
                 self.switching = false

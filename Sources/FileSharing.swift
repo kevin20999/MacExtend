@@ -76,6 +76,7 @@ final class FileSharing: ObservableObject {
                 guard let self else { return }
                 self.revision += 1
                 self.notice = ""
+                self.refreshLinks()
                 guard note.name == NSWorkspace.didMountNotification,
                       let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL,
                       let pending = self.selection, let server = SMBShare(pending.device.address, "") else { return }
@@ -92,11 +93,14 @@ final class FileSharing: ObservableObject {
     }
     func setAutomatic(_ enabled: Bool, id: UUID) {
         prefs.set(enabled, forKey: key(id) + ".automatic")
+        updateWatch(id)
         revision += 1
     }
     func forget(_ id: UUID) {
         selection = nil
         prefs.removeObject(forKey: key(id))
+        prefs.removeObject(forKey: key(id) + ".external")
+        prefs.removeObject(forKey: key(id) + ".pendingDisks")
         setAutomatic(false, id: id)
     }
 
@@ -116,7 +120,7 @@ final class FileSharing: ObservableObject {
         let first = names.isEmpty
         names.append(folder)
         prefs.set(names, forKey: key(id))
-        if first { setAutomatic(true, id: id) }
+        if first { setAutomatic(true, id: id) } else { updateWatch(id) }
         revision += 1
     }
 
@@ -127,12 +131,133 @@ final class FileSharing: ObservableObject {
             .compactMap { SMBShare(device.address, $0) }
     }
 
-    func connected(_ device: NearbyReceiver, authenticated: UUID?) {
+    private var active: NearbyReceiver?
+    private var subscribe: (([String]) -> Void)?
+    private var previous: [String: Bool]?
+    private var ejecting = Set<String>()
+
+    func disconnected() {
+        active = nil
+        subscribe = nil
+        previous = nil
         selection = nil
-        guard let server = SMBShare(device.address, "") else { return }
-        for share in autoTargets(device, authenticated: authenticated, mounted: Set(server.volumes().keys)) {
-            open(share.url)
+    }
+
+    func connected(_ device: NearbyReceiver, authenticated: UUID?, watch: @escaping ([String]) -> Void = { _ in }) {
+        disconnected()
+        guard let id = device.wiredID, id == authenticated,
+              device.mode == .wifi || device.mode == .thunderbolt,
+              let server = SMBShare(device.address, "") else { return }
+        active = device
+        if device.supportsDiskSync, let pending = prefs.stringArray(forKey: key(id) + ".pendingDisks"), automatic(id) {
+            let valid = pending.filter { !$0.isEmpty && SMBShare(device.address, $0)?.name == $0 }
+            prefs.set(folders(id) + valid.filter { !folders(id).contains($0) }, forKey: key(id))
+            prefs.set(Array(Set(external(id)).union(valid)), forKey: key(id) + ".external")
+            prefs.removeObject(forKey: key(id) + ".pendingDisks")
         }
+        refreshLinks()
+        if device.supportsDiskSync {
+            subscribe = watch
+            updateWatch(id)
+        } else {
+            openFolders(device, server: server, id: id)
+        }
+    }
+
+    private func external(_ id: UUID) -> [String] {
+        prefs.stringArray(forKey: key(id) + ".external") ?? []
+    }
+
+    private func updateWatch(_ id: UUID) {
+        guard active?.wiredID == id else { return }
+        previous = nil
+        guard automatic(id) else { subscribe?([]); return }
+        subscribe?(folders(id))
+        guard subscribe != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.active?.wiredID == id, self.previous == nil, self.automatic(id),
+                  let device = self.active, let server = SMBShare(device.address, "") else { return }
+            self.openFolders(device, server: server, id: id)
+        }
+    }
+
+    private func openFolders(_ device: NearbyReceiver, server: SMBShare, id: UUID) {
+        for share in autoTargets(device, authenticated: id, mounted: Set(server.volumes().keys))
+        where !external(id).contains(share.name) { open(share.url) }
+    }
+
+    func receiveDisks(_ state: [String: Bool]) {
+        guard let device = active, let id = device.wiredID, automatic(id),
+              let server = SMBShare(device.address, "") else { return }
+        let mounted = server.volumes()
+        let old = previous
+        let known = Set(external(id)).union(state.keys.filter { folders(id).contains($0) })
+        if known != Set(external(id)) { prefs.set(Array(known), forKey: key(id) + ".external") }
+        let state = Dictionary(uniqueKeysWithValues: known.map { ($0, state[$0] ?? false) })
+        previous = state
+        refreshLinks()
+        for name in folders(id) {
+            guard !name.isEmpty, let share = SMBShare(device.address, name) else { continue }
+            if state[name] == false {
+                if let url = mounted[name] { eject(share, url, id: id) }
+            } else if mounted[name] == nil && (old == nil || (old?[name] == false && state[name] == true)) {
+                open(share.url)
+            }
+        }
+        revision += 1
+    }
+
+    private func eject(_ share: SMBShare, _ url: URL, id: UUID) {
+        guard url.deletingLastPathComponent().path == "/Volumes",
+              ejecting.insert(url.path).inserted else { return }
+        DispatchQueue.global(qos: .utility).async {
+            // No force flag. Recheck host, share and path immediately before unmounting.
+            let ok = share.volumes()[share.name]?.path == url.path && Darwin.unmount(url.path, 0) == 0
+            DispatchQueue.main.async {
+                self.ejecting.remove(url.path)
+                guard let device = self.active, device.wiredID == id, self.automatic(id),
+                      device.address.debugDescription == share.host else { return }
+                if self.previous?[share.name] == true && share.volumes()[share.name] == nil {
+                    self.open(share.url)
+                } else if !ok && share.volumes()[share.name] != nil {
+                    self.notice = "未能推出 " + share.name + "，请关闭占用文件后在访达推出。"
+                }
+                self.refreshLinks()
+            }
+        }
+    }
+
+    func unavailable(_ name: String, id: UUID) -> Bool {
+        active?.wiredID == id && previous?[name] == false
+    }
+
+    private func refreshLinks() {
+        guard let device = active, let id = device.wiredID,
+              let server = SMBShare(device.address, ""),
+              let root = prefs.string(forKey: key(id) + ".shortcutFolder"),
+              let links = prefs.dictionary(forKey: key(id) + ".shortcuts") as? [String: String] else { return }
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(root, isDirectory: true)
+        guard !root.isEmpty, root != ".", root != "..", !root.contains("/"),
+              (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
+        let volumes = server.volumes()
+        for (label, path) in links {
+            let components = path.components(separatedBy: "/")
+            guard let name = components.first, folders(id).contains(name),
+                  ([label] + components).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else { continue }
+            let link = folder.appendingPathComponent(label, isDirectory: false)
+            let target = volumes[name].map { ([$0.path] + components.dropFirst()).joined(separator: "/") }
+            Self.syncLink(link, target: previous?[name] == false ? nil : target, prefs: prefs, key: key(id) + ".link." + label)
+        }
+    }
+
+    static func syncLink(_ link: URL, target: String?, prefs: UserDefaults, key: String) {
+        let fm = FileManager.default
+        if let current = try? fm.destinationOfSymbolicLink(atPath: link.path) {
+            guard current == prefs.string(forKey: key), current != target else { return }
+            guard unlink(link.path) == 0 else { return }
+            prefs.removeObject(forKey: key)
+        }
+        if let target, symlink(target, link.path) == 0 { prefs.set(target, forKey: key) }
     }
 
     func choose(_ device: NearbyReceiver) {
@@ -177,7 +302,7 @@ struct FileSharingRow: View {
                         Button("在访达中打开") { choose() }
                     } else {
                         Menu("在访达中打开") {
-                            ForEach(Set(saved).union(volumes.keys).sorted(), id: \.self) { folder in
+                            ForEach(Set(saved).union(volumes.keys).filter { !files.unavailable($0, id: id) }.sorted(), id: \.self) { folder in
                                 Button(folder) {
                                     if let url = volumes[folder] { files.open(url) }
                                     else if authenticated, let share = SMBShare(device.address, folder) { files.open(share.url) }
@@ -221,5 +346,58 @@ struct ShareSetup: View {
                 }
             }
         }.padding(.bottom, 14)
+    }
+}
+
+// Only disclose the state of requested, non-guest SMB shares rooted on local disks.
+final class DiskWatch {
+    private var observers = [NSObjectProtocol]()
+    private let center = NSWorkspace.shared.notificationCenter
+    private let queue = DispatchQueue(label: "MacExtend.diskWatch", qos: .utility)
+    private var generation = 0
+    private let names: Set<String>
+    private let report: ([String: Bool]) -> Void
+    init(names: Set<String>, report: @escaping ([String: Bool]) -> Void) {
+        self.names = names
+        self.report = report
+        for event in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+        }
+        refresh()
+    }
+    deinit { for observer in observers { center.removeObserver(observer) } }
+
+    static func snapshot(_ data: Data, names: Set<String>, local: Set<String>) -> [String: Bool]? {
+        guard let records = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return nil }
+        var state = [String: Bool]()
+        for row in records.values {
+            guard let name = row["smb_name"] as? String, names.contains(name),
+                  let path = row["path"] as? String, path.hasPrefix("/Volumes/"),
+                  let root = path.dropFirst(9).split(separator: "/").first, root != ".", root != ".." else { continue }
+            state[name] = row["smb_guest_access"] as? Int == 0 && row["smb_shared"] as? Int == 1 && local.contains("/Volumes/" + root)
+        }
+        return state
+    }
+
+    private func refresh() {
+        generation += 1
+        let token = generation
+        queue.async { [weak self, names] in
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/sharing")
+            process.arguments = ["-l", "-f", "json"]
+            process.standardOutput = pipe
+            do { try process.run() } catch { return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) else { return }
+            let local = Set(volumes.filter { $0.path.hasPrefix("/Volumes/") && (try? $0.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == true }.map(\.path))
+            guard let state = Self.snapshot(data, names: names, local: local) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.report(state)
+            }
+        }
     }
 }

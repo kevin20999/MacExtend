@@ -36,7 +36,37 @@ import SwiftUI
         for mode in [LinkMode.thunderbolt, .wifi] {
             precondition(files.autoTargets(receiver(mode), authenticated: id, mounted: ["移动硬盘"]) == [share])
         }
+        let json = Data(#"{"disk":{"path":"/Volumes/Disk","smb_name":"移动硬盘","smb_guest_access":0,"smb_shared":1},"home":{"path":"/Users/example","smb_name":"home","smb_shared":1,"smb_guest_access":0}}"#.utf8)
+        let requested: Set<String> = ["移动硬盘","home"]
+        for online in [false,true,false,true] {
+            let snapshot = DiskWatch.snapshot(json, names: requested, local: online ? ["/Volumes/Disk"] : [])
+            precondition(snapshot == ["移动硬盘": online])
+        }
+        precondition(DiskWatch.snapshot(json, names: ["other"], local: ["/Volumes/Disk"]) == [:])
+        precondition(DiskWatch.snapshot(Data(), names: requested, local: []) == nil)
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        func sync(_ path: String?) { FileSharing.syncLink(link, target: path, prefs: prefs, key: "test.link") }
+        sync("/Volumes/Disk")
+        sync(nil)
+        precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == nil)
+        sync("/Volumes/Disk-1")
+        precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == "/Volumes/Disk-1")
+        sync(nil)
+        try! Data([42]).write(to: link, options: .withoutOverwriting)
+        sync("/Volumes/Disk")
+        sync(nil)
+        precondition((try? Data(contentsOf: link)) == Data([42]))
+        try! FileManager.default.removeItem(at: link)
+        let capable = NearbyReceiver(name: "Test", address: ip, port: 1234, mode: .thunderbolt, wiredID: id, supportsDiskSync: true)
+        var subscription = [String]()
+        files.connected(capable, authenticated: nil) { subscription = $0 }
+        precondition(subscription.isEmpty)
+        files.connected(capable, authenticated: id) { subscription = $0 }
+        precondition(subscription == files.folders(id))
         files.setAutomatic(false, id: id)
+        precondition(subscription.isEmpty)
+        files.disconnected()
+        print("PASS disk snapshots, subscription, shortcut removal, reconnect and collision protection")
         precondition(files.autoTargets(receiver(.wifi), authenticated: id, mounted: []).isEmpty)
         print("PASS share matching, escaping, pairing, link policy and opt-in")
         _ = NSApplication.shared
