@@ -4,6 +4,10 @@
 
 把另一台 Mac 用作扩展屏，也可以用主机的键鼠操作它自己的桌面。两台电脑打开同一个 App，分别选择「主机」和「接收端」。
 
+[![观看 MacExtend 产品介绍，旧 Mac 变成第二块屏幕](Assets/Video/MacExtend-Intro.jpg)](https://github.com/kevin20999/MacExtend/blob/main/Assets/Video/MacExtend-Intro.mp4)
+
+[▶ 观看 24 秒产品介绍](https://github.com/kevin20999/MacExtend/blob/main/Assets/Video/MacExtend-Intro.mp4) · [下载 MP4（1080p，约 6 MB）](https://github.com/kevin20999/MacExtend/raw/refs/heads/main/Assets/Video/MacExtend-Intro.mp4)
+
 另可同时连接一台 [文石 Tab 10C Pro（实验版 USB 扩展屏）](Android/README.md)。在主机的「Mac 扩展屏」菜单中选择「连接文石扩展屏（USB）」。文石需要单独安装 Android 接收端。
 
 <p align="center">
