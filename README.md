@@ -2,11 +2,21 @@
 
 <img src="Assets/AppIcon.png" alt="Mac 扩展屏图标" width="100">
 
-把另一台 Mac 用作扩展屏，也可以用主机的键鼠操作它自己的桌面。两台电脑打开同一个 App，分别选择「主机」和「接收端」。
+把窗口拖到旧 Mac 上，给主屏腾出空间。想用旧 Mac 自己的应用时，把指针移到扩展屏，在主机触控板上四指横滑，就能用同一套键鼠操作两台 Mac。
 
-[![观看 MacExtend 产品介绍，旧 Mac 变成第二块屏幕](Assets/Video/MacExtend-Intro.jpg)](https://github.com/kevin20999/MacExtend/blob/main/Assets/Video/MacExtend-Intro.mp4)
+<p align="center">
+  <img src="Assets/Video/MacExtend-Intro.jpg" width="49%" alt="把主机上的照片窗口拖到旧 Mac 的屏幕上">
+  <img src="Assets/Video/gesture.jpg" width="49%" alt="四指横滑切换到旧 Mac 的桌面，反向滑动返回扩展屏">
+  <br>
+  <img src="Assets/Video/finder.jpg" width="49%" alt="开启文件共享后，在访达中访问旧 Mac 的文件和共享硬盘">
+  <img src="Assets/Video/connections.jpg" width="49%" alt="通过雷雳、USB-C 数据线或 Wi-Fi 连接两台 Mac">
+</p>
 
-[▶ 观看 24 秒产品介绍](https://github.com/kevin20999/MacExtend/blob/main/Assets/Video/MacExtend-Intro.mp4) · [下载 MP4（1080p，约 6 MB）](https://github.com/kevin20999/MacExtend/raw/refs/heads/main/Assets/Video/MacExtend-Intro.mp4)
+以上为功能示意图。可点击图片放大，或[下载 24 秒介绍视频（1080p，约 6 MB）](https://github.com/kevin20999/MacExtend/raw/refs/heads/main/Assets/Video/MacExtend-Intro.mp4)。
+
+## 连接两台 Mac
+
+两台 Mac 打开同一个 App，分别选择「主机」和「接收端」。在主机上选择接收端，再选择「纯扩展屏」或「扩展屏＋键鼠」。
 
 另可同时连接一台 [文石 Tab 10C Pro（实验版 USB 扩展屏）](Android/README.md)。在主机的「Mac 扩展屏」菜单中选择「连接文石扩展屏（USB）」。文石需要单独安装 Android 接收端。
 
