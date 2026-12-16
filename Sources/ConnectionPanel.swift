@@ -31,6 +31,26 @@ private struct OptionStyle: ButtonStyle {
     }
 }
 
+private extension View {
+    @ViewBuilder func panelSurface(_ radius: CGFloat, fallback: Color) -> some View {
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius))
+        } else {
+            self.background(fallback).cornerRadius(radius)
+        }
+    }
+
+    @ViewBuilder func actionSurface(_ primary: Bool) -> some View {
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular.tint(primary ? selectionBlue : nil).interactive(),
+                             in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        } else {
+            self.background(primary ? selectionBlue : Color.primary.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+}
+
 private struct ActionStyle: ButtonStyle {
     let primary: Bool
     @Environment(\.isEnabled) private var enabled
@@ -44,8 +64,7 @@ private struct ActionStyle: ButtonStyle {
             .frame(maxWidth: .infinity)
             .frame(height: 58)
             .foregroundColor(primary ? .white : .primary)
-            .background(primary ? selectionBlue : Color.primary.opacity(0.14))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .actionSurface(primary)
             .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.46)
             .contentShape(Rectangle())
     }
@@ -97,9 +116,7 @@ private struct SelectionField<Choices: View>: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 46)
-        .background(Color.primary.opacity(0.08))
-        .cornerRadius(10)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.16)))
+        .panelSurface(10, fallback: Color.primary.opacity(0.08))
         .contentShape(Rectangle())
     }
 }
@@ -131,6 +148,11 @@ private struct ConnectionBadge: LabelStyle {
 
 struct ConnectionPanel: View {
     @ObservedObject var app: AppController
+    @ObservedObject private var screenControls: ScreenControls
+    init(app: AppController) {
+        self.app = app
+        self.screenControls = app.screens
+    }
     @Environment(\.colorScheme) private var theme
     private var locked: Bool { app.host != nil || app.receiver != nil }
     private var mode: ConnectionUse { app.host?.connectionUse ?? app.selectedConnectionUse }
@@ -144,14 +166,10 @@ struct ConnectionPanel: View {
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundColor(Color.primary.opacity(0.88))
                 Spacer()
-                HStack(spacing: 0) {
-                    roleButton(false)
-                    roleButton(true)
-                }
-                .padding(1)
-                .background(Color.primary.opacity(0.08))
-                .cornerRadius(10)
-                .disabled(locked)
+                if app.isReceiver {
+                    HStack(spacing: 0) { roleButton(false); roleButton(true) }
+                        .padding(1).panelSurface(10, fallback: Color.primary.opacity(0.08)).disabled(locked)
+                } else { options }
             }
             .padding(.leading, 108)
             .padding(.trailing, 15)
@@ -164,12 +182,16 @@ struct ConnectionPanel: View {
                     hostOptions
                 }
             }
-            .padding(.horizontal, 34)
-            .padding(.top, 32)
-            .padding(.bottom, 28)
+            .padding(.horizontal, app.isReceiver ? 34 : 18)
+            .padding(.top, app.isReceiver ? 32 : 10)
+            .padding(.bottom, app.isReceiver ? 28 : 16)
         }
-        .frame(minWidth: 640, minHeight: 486)
-        .background(theme == .dark ? Color(white: 0.13) : Color(white: 0.97))
+        .frame(minWidth: app.isReceiver ? 640 : 475, minHeight: 486)
+        .background(Group {
+            if #available(macOS 26, *) {
+                Rectangle().fill(.regularMaterial)
+            } else { theme == .dark ? Color(white: 0.13) : Color(white: 0.97) }
+        })
         .ignoresSafeArea()
     }
 
@@ -189,110 +211,234 @@ struct ConnectionPanel: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private var deviceLabel: String {
-        if app.useDirectCode { return "备用直连码" }
-        guard let device = app.selectedReceiver else { return "正在查找接收端…" }
-        return device.name + " · " + device.mode.label
+    @State private var calibration = false
+    @State private var helpOpen = false
+    @State private var launchError = false
+    private var peer: NearbyReceiver? { app.host?.verifiedFilePeer }
+    private var controls: ScreenControls { screenControls }
+    private var asleep: Bool { controls.state?.contains(.asleep) == true }
+    private var secured: Bool { controls.state?.contains(.locked) == true }
+    private var direct: Bool {
+        secured && controls.state?.contains(.lockInput) == true && app.host?.supportsCombinedDesktopSpaces == true && canSwitch
+    }
+    private var busy: Bool { !app.connected && (app.host != nil || app.isReconnecting) }
+    private var name: String { app.useDirectCode ? "备用直连码" : app.selectedReceiver?.name ?? "查找接收端…" }
+
+    @ViewBuilder private var routes: some View {
+        if let device = app.selectedReceiver, device.wiredID != nil, !app.useDirectCode {
+            ForEach([LinkMode.automatic] + LinkMode.priority, id: \.self) { link in
+                Button((link == app.linkPreference ? "✓  " : "") + link.label) { app.selectLink(link) }
+                    .disabled(busy || (link != .automatic && !device.routes(in: app.nearbyChoices).contains { $0.mode == link }))
+            }
+        }
+    }
+
+    private var options: some View {
+        Menu {
+            if !locked {
+                Button("切换为接收端") { app.selectRole(receiver: true) }
+            }
+            if app.connected {
+                if peer != nil { Menu("连接方式") { routes } }
+                Button("使用说明与屏幕排列") { helpOpen = true }
+                if controls.available { sync }
+                if secured && asleep { Button("仅点亮屏幕") { controls.perform(.wake) } }
+                if secured && sharingURL != nil { Button("使用系统屏幕共享", action: openLogin) }
+            }
+            if !app.mixer.routes.isEmpty {
+                Button("校准播放延迟") { calibration = true }
+                    .disabled(app.mixer.routes.filter(\.enabled).count < 2)
+            }
+            if locked || busy {
+                Divider()
+                Button(app.connected ? "断开连接" : "取消连接", action: app.disconnect)
+            }
+        } label: {
+            Image(systemName:"ellipsis").font(.system(size:18,weight:.bold)).frame(width:40,height:28)
+                .panelSurface(8,fallback:Color.primary.opacity(0.08))
+        }.menuStyle(BorderlessButtonMenuStyle(showsMenuIndicator:false)).fixedSize()
+        .accessibilityLabel("更多操作")
+        .popover(isPresented:$calibration) { SpeakerCalibrationView(mixer:app.mixer) }
+        .popover(isPresented:$helpOpen) { inlineHelp.frame(width:600) }
+    }
+
+    private var sync: some View {
+        Toggle("与主机同步",isOn:Binding(get:{ controls.follow },set:controls.setFollow))
+            .toggleStyle(CheckboxToggleStyle()).help("同步锁屏、熄屏和唤醒")
+    }
+
+    private var identity: some View {
+        VStack(spacing:7) {
+            if locked || busy {
+                Text(name).lineLimit(1).font(.system(size:23,weight:.semibold))
+            } else {
+                Menu {
+                    ForEach(app.selectableDevices,id:\.endpointLabel) { device in
+                        Button(device.endpointLabel) { app.chooseReceiver(device) }
+                    }
+                    Divider()
+                    if app.useDirectCode { Button("自动查找接收端") { app.chooseReceiver(app.nearbyChoices.first) } }
+                    else { Button("使用备用直连码…") { app.chooseReceiver(nil,direct:true) } }
+                } label: { Text(name).font(.system(size:23,weight:.semibold)).lineLimit(1).truncationMode(.middle).frame(maxWidth:315) }
+                .menuStyle(BorderlessButtonMenuStyle()).fixedSize().accessibilityLabel("接收端")
+            }
+            HStack(spacing:7) {
+                Circle().fill(secured ? Color.orange : asleep || !app.connected ? Color.gray : Color.green).frame(width:10,height:10)
+                Text(secured ? "已锁定" : asleep ? "已熄屏" : app.connected ? "已连接" : busy ? "连接中" : "未连接")
+                if app.connected, let device = app.selectedReceiver { Text("· " + device.mode.label).foregroundColor(.secondary) }
+            }.font(.system(size:15))
+        }
+    }
+
+    private var header: some View {
+        let large = !app.connected || secured || asleep
+        return Group {
+            if large {
+                VStack(spacing:15) {
+                    PanelLaptop(connected:app.connected,locked:secured,asleep:asleep,local:false,width:212)
+                    identity
+                }
+            } else {
+                HStack(spacing:24) {
+                    PanelLaptop(connected:true,locked:false,asleep:false,local:app.sharedInputRequested,width:144)
+                    identity
+                }
+            }
+        }.frame(maxWidth:.infinity)
+    }
+
+    @ViewBuilder private var setup: some View {
+        Divider()
+        if app.enteringDigits || app.useDirectCode {
+            let digits = app.enteringDigits
+            Text(digits ? "输入接收端显示的 6 位数字" : "粘贴接收端的备用直连码").font(.headline)
+            TextField(digits ? "6 位数字" : "备用直连码",text:$app.input,onCommit:app.connect)
+                .textFieldStyle(RoundedBorderTextFieldStyle()).focusCodeOnAppear()
+                .font(.system(size:digits ? 28 : 16,design:.monospaced)).multilineTextAlignment(.center)
+        } else if app.selectedReceiver?.wiredID != nil {
+            Menu("连接方式    " + app.linkPreference.label) { routes }.controlSize(.large).disabled(busy)
+        }
+        if !app.enteringDigits {
+            ForEach([ConnectionUse.display,.combined],id:\.rawValue) { use in
+                Button { app.chooseMode(use) } label: {
+                    HStack(spacing:12) {
+                        Image(systemName:mode == use ? "largecircle.fill.circle" : "circle")
+                            .foregroundColor(mode == use ? Color.blue : .secondary)
+                        Text(use.title).fontWeight(.medium)
+                        Spacer()
+                        Text(hint(use)).font(.system(size:13)).foregroundColor(.secondary).lineLimit(1)
+                    }.font(.system(size:17)).frame(height:30).contentShape(Rectangle())
+                }.buttonStyle(OptionStyle()).disabled(busy || !app.supports(use))
+            }
+        }
+    }
+
+    @ViewBuilder private var connectedBody: some View {
+        if secured || asleep {
+            Divider()
+            HStack(spacing:14) {
+                Image(systemName:"keyboard").font(.system(size:50))
+                Image(systemName:"computermouse").font(.system(size:38))
+            }.foregroundColor(.secondary)
+            Text(secured ? (direct ? (app.sharedInputRequested ? "移入扩展屏，点击系统密码框后输入密码" : "使用主机键鼠解锁") :
+                 sharingURL == nil ? "请在接收端解锁" : "使用系统屏幕共享登录") : "点亮后继续使用扩展屏")
+                .font(.system(size:17,weight:.medium))
+            sync
+        } else {
+            SpeakerControls(mixer:app.mixer)
+            if let device = app.fileDevice, device.mode == .thunderbolt || device.mode == .wifi {
+                FileSharingRow(files:app.files,device:device,authenticated:app.verifiedFileDevice).id(device.endpointLabel)
+            }
+            if controls.available {
+                Divider()
+                HStack(spacing:14) {
+                    Button { controls.perform(.lock) } label: { Label("锁屏",systemImage:"lock") }
+                    Button { controls.perform(.off) } label: { Label("熄屏",systemImage:"moon") }
+                }.buttonStyle(PanelKey()).disabled(controls.state == nil)
+            }
+        }
+        if controls.state?.contains(.failed) == true { Text("操作未生效，请检查接收端权限和屏幕状态。") }
+    }
+
+    private func desktopKey(_ local: Bool) -> some View {
+        let selected = app.sharedInputRequested == local
+        return Button { if !selected { app.toggleSharedInput() } } label: {
+            VStack(spacing:4) {
+                Image(systemName:local ? "laptopcomputer" : "rectangle.on.rectangle").font(.system(size:23))
+                Text(local ? name + " 的桌面" : "主机扩展桌面").font(.system(size:16,weight:.semibold))
+            }
+        }.buttonStyle(PanelKey(kind:selected ? .pressed : .normal,height:70))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var primary: some View {
+        if app.enteringDigits {
+            Button("验证数字",action:app.connect).disabled(app.input.count != 6)
+        } else if !app.connected {
+            if busy {
+                Button(app.isReconnecting ? "正在重新连接…  ·  取消" : "正在连接…  ·  取消",action:app.disconnect)
+            } else {
+                Button(action:app.connect) {
+                    Label(app.useDirectCode ? "连接扩展屏" : "连接" + (app.selectedReceiver?.name ?? "扩展屏"),systemImage:"link")
+                }.disabled(app.useDirectCode ? app.input.isEmpty : app.selectedReceiver == nil || app.missingRoute)
+                .keyboardShortcut(.defaultAction)
+            }
+        } else if secured && (direct || sharingURL != nil) {
+            Button {
+                if direct { app.toggleLockInput() } else { openLogin() }
+            } label: {
+                Label(direct && app.sharedInputRequested ? "停止控制" : "解锁" + name,systemImage:"lock.open")
+            }.disabled(direct && app.preparingSpace)
+        } else if asleep {
+            Button { controls.perform(.wake) } label: { Label("点亮屏幕",systemImage:"sun.max") }
+        } else if secured {
+            Text("请在接收端解锁").font(.headline).frame(height:70)
+        } else if canSwitch {
+            HStack(spacing:3) { desktopKey(false); desktopKey(true) }
+                .padding(3).background(Color.primary.opacity(0.10)).cornerRadius(14).disabled(app.preparingSpace)
+        } else {
+            Button("调整屏幕排列") { helpOpen = true }
+        }
     }
 
     private var hostOptions: some View {
-        Group {
-            SelectionField(title: "接收端", value: deviceLabel, icon: "laptopcomputer",
-                           locked: locked, connected: app.connected) {
-                ForEach(app.selectableDevices, id: \.endpointLabel) { device in
-                    Button(device.endpointLabel) {
-                        app.chooseReceiver(device)
-                    }
-                }
-                if app.useDirectCode {
-                    Button("自动查找接收端") { app.chooseReceiver(app.nearbyChoices.first) }
-                } else {
-                    Divider()
-                    Button("使用备用直连码…") { app.chooseReceiver(nil, direct: true) }
-                }
-            }
-            if !app.useDirectCode, !app.enteringDigits, let device = app.selectedReceiver, device.wiredID != nil {
-                linkSelector(device)
-            }
-            if app.enteringDigits || (app.useDirectCode && !locked) {
-                VStack(spacing: 20) {
-                    Text(app.enteringDigits ? "输入接收端显示的 6 位数字" : "粘贴接收端的备用直连码")
-                        .font(.system(size: 21, weight: .medium))
-                    TextField(app.enteringDigits ? "6 位数字" : "备用直连码", text: $app.input,
-                              onCommit: app.connect)
-                        .textFieldStyle(PlainTextFieldStyle())
-                        .focusCodeOnAppear()
-                        .font(.system(size: app.enteringDigits ? 34 : 17, design: .monospaced))
-                        .multilineTextAlignment(.center)
-                        .padding(12)
-                        .frame(maxWidth: app.enteringDigits ? 270 : .infinity)
-                        .background(Color.primary.opacity(0.08))
-                        .cornerRadius(10)
-                }
-                .frame(maxHeight: .infinity)
-            } else {
+        VStack(spacing:12) {
+            GeometryReader { size in
                 ScrollView {
-                    VStack(spacing: 18) {
-                        modes
-                        SpeakerControls(mixer: app.mixer)
-                        if let device = app.fileDevice, device.mode == .thunderbolt || device.mode == .wifi {
-                            FileSharingRow(files: app.files, device: device, authenticated: app.verifiedFileDevice)
-                                .id(device.endpointLabel)
-                        }
-                    }.padding(.vertical, 8)
+                    VStack(spacing:16) {
+                        header
+                        if app.connected { connectedBody } else { setup }
+                        let notice = app.linkNotice ?? app.status
+                        if !notice.isEmpty { Text(notice).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true) }
+                    }.padding(.horizontal,5).padding(.vertical,8).frame(minHeight:size.size.height,alignment:.center)
                 }
             }
-            let notice = app.linkNotice ?? app.status
-            if !app.connected || !notice.isEmpty {
-                Text(notice)
-                    .font(.system(size: 14))
-                    .lineLimit(2)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 40)
-            }
-            hostActions.padding(.top, app.connected && notice.isEmpty ? 12 : 0)
+            Divider()
+            primary.buttonStyle(PanelKey(kind:.blue,height:74))
+        }.alert(isPresented:$launchError) {
+            Alert(title:Text("无法打开系统屏幕共享"),message:Text("请在接收端本机解锁。"))
         }
     }
-
-    private func linkSelector(_ device: NearbyReceiver) -> some View {
-        let routes = device.routes(in: app.nearbyChoices)
-        let highlight = theme == .dark ? Color.white.opacity(0.17) : Color.white
-        return HStack(spacing: 0) {
-            Text("连接方式").frame(width: 96, alignment: .leading)
-            HStack(spacing: 2) {
-                ForEach([LinkMode.automatic] + LinkMode.priority, id: \.self) { link in
-                    let selected = link == app.linkPreference
-                    let available = link == .automatic || routes.contains { $0.mode == link }
-                    Button(action: { app.selectLink(link) }) {
-                        Text(link.label)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(Color.primary.opacity(selected ? 1 : 0.74))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 32)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(selected ? highlight : .clear))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(OptionStyle())
-                    .disabled(!available)
-                    .opacity(available || selected ? 1 : 0.5)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-            .padding(3)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.075)))
-            .disabled(locked && !app.connected)
-        }
-        .font(.system(size: 18, weight: .medium))
-        .padding(.top, 16)
+    private var sharingURL: URL? {
+        guard let peer, peer.mode == .thunderbolt || peer.mode == .wifi else { return nil }
+        let host = peer.address.rawValue.map { String($0) }.joined(separator: ".")
+        return URL(string: "vnc://" + host)
     }
 
-    private var modes: some View {
-        VStack(spacing: 0) {
-            ForEach([ConnectionUse.display, .combined], id: \.rawValue) { use in
-                modeRow(use)
-                if app.connected && mode == use && app.guideExpanded { inlineHelp }
-            }
+    private func openLogin() {
+        guard let url = sharingURL else { return }
+        controls.perform(.wake)
+        // Only the system client handles login. Its launch is not evidence of unlock.
+        let locations = ["/System/Applications/Utilities/Screen Sharing.app",
+                         "/System/Library/CoreServices/Applications/Screen Sharing.app"]
+        guard let systemClient = locations.map({ URL(fileURLWithPath: $0) }).first(where: {
+            Bundle(url: $0)?.bundleIdentifier == "com.apple.ScreenSharing"
+        }) else {
+            launchError = true
+            return
+        }
+        NSWorkspace.shared.open([url], withApplicationAt: systemClient, configuration: .init()) { _, error in
+            DispatchQueue.main.async { launchError = error != nil }
         }
     }
 
@@ -328,95 +474,6 @@ struct ConnectionPanel: View {
         .padding(.vertical, 21)
         .background(PaperNote())
         .padding(.bottom, 4)
-    }
-
-    private func modeRow(_ use: ConnectionUse) -> some View {
-        let selected = mode == use
-        let disabled = locked || !app.supports(use)
-        let compact = app.connected || !app.mixer.routes.isEmpty
-        return Button(action: { app.chooseMode(use) }) {
-            HStack(spacing: 0) {
-                Image(systemName: use.symbol)
-                    .font(.system(size: compact ? 25 : 29))
-                    .scaleEffect(x: use == .display ? -1 : 1, y: 1)
-                    .overlay(Group {
-                        if use == .combined {
-                            Image(systemName: "cursorarrow").font(.system(size: 12)).offset(y: -3)
-                        }
-                    })
-                    .foregroundColor(selected ? selectionBlue : .primary)
-                    .frame(width: compact ? 44 : 62)
-                    .padding(.trailing, compact ? 12 : 18)
-                Text(use.title)
-                    .font(.system(size: compact ? 20 : 24, weight: .semibold))
-                    .frame(width: compact ? 166 : 186, alignment: .leading)
-                Text(hint(use))
-                    .font(.system(size: compact ? 16 : 19))
-                    .foregroundColor(Color.primary.opacity(0.73))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                Spacer(minLength: 4)
-                if app.connected && selected { Color.clear.frame(width: 110, height: 1) }
-                Circle()
-                    .fill(selected ? Color.white : .clear)
-                    .overlay(Circle().strokeBorder(selected ? selectionBlue : Color.secondary,
-                                                  lineWidth: selected ? 6 : 2))
-                    .frame(width: 24, height: 24)
-                    .padding(.trailing, 11)
-                    .accessibilityHidden(true)
-            }
-            .foregroundColor(.primary)
-            .frame(maxWidth: .infinity, minHeight: compact ? 66 : 78, maxHeight: compact ? 66 : .infinity)
-            .overlay(Color.primary.opacity(app.connected && selected ? 0 : 0.11).frame(height: 1), alignment: .bottom)
-            .contentShape(Rectangle())
-            .opacity(disabled && !selected ? 0.72 : 1)
-        }
-        .buttonStyle(OptionStyle())
-        .disabled(disabled)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .overlay(Group {
-            if app.connected && selected {
-                Button(action: app.toggleGuide) {
-                    HStack(spacing: 6) {
-                        Text(app.guideExpanded ? "收起说明" : "使用说明")
-                        Image(systemName: app.guideExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.accentColor)
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(Color.accentColor.opacity(0.10)).cornerRadius(8)
-                }.buttonStyle(PlainButtonStyle())
-                .padding(.trailing, 50)
-            }
-        }, alignment: .trailing)
-    }
-
-    private var switchTitle: String {
-        return app.sharedInputRequested ? "返回扩展桌面" : "切到\(receiverName) 的桌面"
-    }
-
-    private var hostActions: some View {
-        HStack(spacing: 14) {
-            if app.host != nil {
-                Button(app.connected ? "断开连接" : "取消连接", action: app.disconnect)
-                    .buttonStyle(ActionStyle(primary: false))
-                    .frame(width: canSwitch || app.enteringDigits ? 204 : nil)
-                if app.enteringDigits {
-                    Button("验证数字", action: app.connect).buttonStyle(ActionStyle(primary: true))
-                } else if canSwitch {
-                    Button(switchTitle, action: app.toggleSharedInput)
-                        .buttonStyle(ActionStyle(primary: true))
-                        .disabled(app.preparingSpace)
-                }
-            } else {
-                let title = app.selectedReceiver.map { "连接" + $0.name } ?? "连接扩展屏"
-                Button(title, action: app.connect)
-                    .buttonStyle(ActionStyle(primary: true))
-                    .disabled(app.useDirectCode ? app.input.isEmpty : app.selectedReceiver == nil || app.missingRoute)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
     }
 
     private var receiverOptions: some View {
@@ -629,7 +686,6 @@ private struct DisplayArrangement: View {
 
 private struct SpeakerControls: View {
     @ObservedObject var mixer: SpeakerMixer
-    @State private var calibration = false
 
     var body: some View {
         if !mixer.routes.isEmpty {
@@ -648,9 +704,10 @@ private struct SpeakerControls: View {
                 ForEach(mixer.routes) { row in
                     HStack(spacing: 12) {
                         Image(systemName: row.symbol).font(.system(size: 19)).frame(width: 30)
-                        Text(row.name).font(.system(size: 16, weight: .medium))
-                            .lineLimit(1).truncationMode(.middle).frame(width: 150, alignment: .leading)
-                        Slider(value: Binding(get: { row.limit }, set: { mixer.adjust(row.id, limit: $0) }), in: 0...1)
+                        Text(row.name).font(.system(size: 14, weight: .medium))
+                            .lineLimit(1).truncationMode(.middle).frame(width: 116, alignment: .leading)
+                        PanelFader(value: Binding(get: { row.limit }, set: { mixer.adjust(row.id, limit: $0) }))
+                            .help("设置最大音量，音量键统一调节")
                             .accessibilityLabel(Text(row.name + "最大音量"))
                             .disabled(!row.enabled)
                         Text("\(Int((row.limit * 100).rounded()))%")
@@ -658,17 +715,9 @@ private struct SpeakerControls: View {
                             .frame(width: 48, alignment: .trailing)
                         Toggle(row.name, isOn: Binding(get: { row.enabled }, set: { _ in mixer.toggle(row.id) }))
                             .labelsHidden().toggleStyle(SwitchToggleStyle(tint: selectionBlue))
-                    }.frame(height: 37)
+                    }.frame(height: 31)
                 }
-                HStack {
-                    Text(mixer.notice.isEmpty ? "滑块设置各自的最大音量，音量键统一调节。" : mixer.notice)
-                        .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("校准延迟") { calibration = true }
-                        .buttonStyle(PlainButtonStyle()).foregroundColor(.accentColor)
-                        .disabled(mixer.routes.filter(\.enabled).count < 2)
-                        .popover(isPresented: $calibration) { SpeakerCalibrationView(mixer: mixer) }
-                }.font(.system(size: 13))
+                if !mixer.notice.isEmpty { Text(mixer.notice).foregroundColor(.secondary) }
             }
         }
     }

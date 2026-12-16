@@ -30,6 +30,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var linkPreference = LinkMode.automatic
     private var linkClock: Timer?
     private var discovered: Set<NWBrowser.Result> = []
+    var isReconnecting: Bool { reconnectTarget != nil }
     @Published private var reconnectTarget: NearbyReceiver?
     private var failedRoutes = Set<LinkMode>()
     private var switching = false
@@ -60,14 +61,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var generated = ""
     @Published private(set) var awaitingApproval = false
-    @Published private(set) var connected = false {
-        didSet {
-            if connected != oldValue && !isReceiver {
-                guideExpanded = false
-                resizeForGuide()
-            }
-        }
-    }
+    @Published private(set) var connected = false
     @Published private(set) var preparingSpace = false
     @Published private(set) var preferredUse = ConnectionUse(
         rawValue: UserDefaults.standard.integer(forKey: "MacExtendConnectionMode")) ?? .display
@@ -131,6 +125,9 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var backupCode: String?
     @Published private(set) var host: HostSession?
     @Published private(set) var receiver: ReceiverSession?
+    let screens = ScreenControls()
+    private let receiverScreen = ReceiverScreen()
+    private var resumePeer: NearbyReceiver?
     private var viewer: VideoWindow?
     private var persistentCombinedVideo = false
     private let launchSession = LaunchSession(arguments: CommandLine.arguments)
@@ -170,6 +167,29 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        screens.onRest = { [weak self] resting in
+            guard let self else { return }
+            if resting {
+                self.lockRequestUntil = 0
+                if self.sharedInputRequested { self.setSharedInput(false) }
+            }
+            self.refreshScreenSync()
+        }
+        screens.systemSleep = { [weak self] asleep in
+            guard let self else { return }
+            if asleep {
+                self.resumePeer = self.screens.available && self.screens.follow ? self.host?.verifiedFilePeer : nil
+                return
+            }
+            defer { self.resumePeer = nil }
+            guard let peer = self.resumePeer, !self.closing, !self.explicitDisconnect,
+                  !self.isReceiver, self.host == nil else { return }
+            self.failedRoutes.removeAll()
+            self.reconnectAttempts = 0
+            self.discoveryDeadline = Date().addingTimeInterval(40)
+            self.nextAttempt = Date()
+            self.reconnectTarget = peer
+        }
         installMenus()
         if #available(macOS 13, *) {
             refreshLoginItem()
@@ -248,46 +268,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
     var verifiedFileDevice: Bool { connected && host?.verifiedFilePeer != nil }
 
-    @Published private(set) var guideExpanded = false
-
-    func toggleGuide() {
-        guard connected && !isReceiver else { return }
-        guideExpanded.toggle()
-        resizeForGuide()
-    }
-
-    private var guideResize: (original: NSRect, expanded: NSRect)?
-
-    private func resizeForGuide() {
-        let previous = guideResize
-        guideResize = nil
-        guard !window.isZoomed, !window.styleMask.contains(.fullScreen),
-              let visible = window.screen?.visibleFrame else { return }
-        let original = window.frame
-        if connected {
-            let base = previous.flatMap { $0.expanded == original ? $0.original : nil } ?? original
-            let content: CGFloat = guideExpanded ? (host?.connectionUse == .combined ? 714 : 578) : 486
-            let preferred = max(base.height, content + 76 + (mixer.routes.isEmpty ? 0 : 234))
-            let height = min(preferred, visible.height)
-            guard height > base.height else {
-                if base != original { window.setFrame(base, display: true) }
-                return
-            }
-            var frame = base
-            frame.origin.y = max(visible.minY, base.maxY - height)
-            frame.size.height = height
-            window.setFrame(frame, display: true)
-            guideResize = (base, window.frame)
-        } else if let previous, original == previous.expanded {
-            // Restore only when the user has not moved or resized the window.
-            window.setFrame(window.constrainFrameRect(previous.original, to: window.screen), display: true)
-        }
-    }
-
     private func buildWindow() {
         window.title = "Mac 扩展屏"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        if #available(macOS 26, *) {
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        }
         window.toolbar = NSToolbar(identifier: "MacExtend.Connection")
         window.toolbarStyle = .unified
         window.titlebarSeparatorStyle = .none
@@ -320,9 +308,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func changeRole() {
         if isReceiver { mixer.stop() } else { mixer.start() }
-        if !isReceiver, #available(macOS 14.2, *), window.frame.height < 710 {
-            window.setContentSize(NSSize(width: window.frame.width, height: min(710, window.screen?.visibleFrame.height ?? 710)))
-        }
+        let minimum: CGFloat = isReceiver ? 640 : 475
+        window.contentMinSize = NSSize(width: minimum, height: 486)
+        window.setContentSize(NSSize(width: isReceiver ? 701 : 500,
+                                     height: min(isReceiver ? 520 : 600, window.screen?.visibleFrame.height ?? 600)))
         if isReceiver {
             linkClock?.invalidate()
             reconnectTarget = nil
@@ -606,6 +595,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                     self?.trustedIDs.insert(id)
                 }
                 if let session, let peer = session.verifiedFilePeer {
+                    if let id = peer.wiredID, peer.supportsScreenControl {
+                        session.onScreen = { [weak self] state in
+                            self?.screens.received(state)
+                            self?.refreshScreenSync()
+                            self?.startLockInputIfReady()
+                        }
+                        self?.screens.attach(id) { [weak session] in session?.screen($0) }
+                    }
                     session.onDisks = { [weak self] in self?.files.receiveDisks($0) }
                     self?.files.connected(peer, authenticated: peer.wiredID) { [weak session] in session?.watchDisks($0) }
                 }
@@ -619,6 +616,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             session.onStop = { [weak self] reason in
                 guard let self else { return }
+                self.lockRequestUntil = 0
+                self.syncTimer?.invalidate()
+                self.syncTimer = nil
+                self.screens.detach()
                 self.files.disconnected()
                 let wasConnected = self.connected
                 let requestedSwitch = self.switching
@@ -626,7 +627,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
                 if !self.closing, !self.explicitDisconnect, !self.useDirectCode,
                    let current = self.selectedReceiver, let id = current.wiredID,
                    self.trustedIDs.contains(id), self.reconnectAttempts < 4,
-                   requestedSwitch || (self.linkPreference == .automatic && (wasConnected || self.reconnectAttempts > 0 || current.mode.isCable)) {
+                   requestedSwitch || (self.screens.follow && wasConnected && current.supportsScreenControl) || (self.linkPreference == .automatic && (wasConnected || self.reconnectAttempts > 0 || current.mode.isCable)) {
                     if !requestedSwitch {
                         self.failedRoutes.insert(current.mode)
                         self.reconnectTarget = current
@@ -685,7 +686,15 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             self.preparingSpace = false
             self.show("")
         }
-        inputWindow.onSpaceSelection = { [weak self] in self?.setSharedInput($0) }
+        inputWindow.onSpaceSelection = { [weak self] active in
+            guard let self else { return }
+            if active && self.lockRequestUntil > ProcessInfo.processInfo.systemUptime {
+                self.startLockInputIfReady()
+            } else {
+                self.lockRequestUntil = 0
+                self.setSharedInput(active)
+            }
+        }
         let useManualSwitch = { [weak self, weak host] in
             guard let self else { return }
             host?.setVideoOutputPaused(false)
@@ -698,6 +707,61 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         inputWindow.openControlSpace()
     }
 
+    private var syncTimer: Timer?
+    private var sawPointerOutside = false
+    private func refreshScreenSync() {
+        let state = screens.state ?? []
+        host?.setPowerPaused(screens.resting || (screens.follow && !state.intersection([.locked, .asleep]).isEmpty))
+        guard screens.canPrepareInput, state.contains([.locked, .lockInput]),
+              !state.contains(.failed), host?.canShareInput == true,
+              host?.supportsCombinedDesktopSpaces == true else {
+            syncTimer?.invalidate()
+            syncTimer = nil
+            return
+        }
+        guard syncTimer == nil else { return }
+        sawPointerOutside = hostedScreen().map { !$0.frame.contains(NSEvent.mouseLocation) } ?? false
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self, self.screens.canPrepareInput else {
+                timer.invalidate()
+                self?.syncTimer = nil
+                return
+            }
+            guard !self.preparingSpace, !self.sharedInputRequested, let screen = self.hostedScreen(),
+                  ScreenState.current.intersection([.locked, .asleep]).isEmpty else { return }
+            if !screen.frame.contains(NSEvent.mouseLocation) { self.sawPointerOutside = true; return }
+            guard self.sawPointerOutside, NSEvent.pressedMouseButtons == 0 else { return }
+            timer.invalidate()
+            self.syncTimer = nil
+            self.toggleLockInput()
+        }
+        syncTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private var lockRequestUntil: TimeInterval = 0
+    func toggleLockInput() {
+        guard host?.canShareInput == true, screens.state?.contains([.locked, .lockInput]) == true,
+              !preparingSpace else { return }
+        screens.cancelPreparation()
+        if sharedInputRequested { toggleSharedInput(); return }
+        lockRequestUntil = ProcessInfo.processInfo.systemUptime + 8
+        if screens.state?.contains(.asleep) == true { screens.perform(.wake) }
+        else { startLockInputIfReady() }
+    }
+
+    private func startLockInputIfReady() {
+        guard let state = screens.state, state.contains(.locked) else { lockRequestUntil = 0; return }
+        guard !state.contains(.asleep), lockRequestUntil > ProcessInfo.processInfo.systemUptime,
+              !sharedInputRequested else { return }
+        if let input = sharedInputWindow, input.usesDedicatedSpace, !input.spaceSelected {
+            if !input.selectControlSpace() { lockRequestUntil = 0 }
+            return
+        }
+        lockRequestUntil = 0
+        setSharedInput(true, lockOnly: true)
+    }
+
     func toggleSharedInput() {
         DesktopSwitchLog.event("switch-button")
         if let inputWindow = sharedInputWindow, inputWindow.usesDedicatedSpace {
@@ -708,7 +772,11 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         setSharedInput(!sharedInputRequested)
     }
 
-    private func setSharedInput(_ active: Bool) {
+    private func setSharedInput(_ active: Bool, lockOnly: Bool = false) {
+        if active, screens.state?.contains(.locked) == true, !lockOnly {
+            sharedInputWindow?.selectExtensionSpace()
+            return
+        }
         guard let host, host.canShareInput, active != sharedInputRequested else { return }
         sharedInputRequested = active
         let dedicated = sharedInputWindow?.usesDedicatedSpace == true
@@ -721,7 +789,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         } else {
             closeSharedInputWindow()
         }
-        host.requestSharedInput(active, videoPaused: dedicated && active)
+        host.requestSharedInput(active, videoPaused: dedicated && active, lockOnly: lockOnly)
     }
 
     private func closeSharedInputWindow() {
@@ -783,8 +851,8 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func beginReceivingSharedInput(_ complete: @escaping (SharedInputProtocol.Result) -> Void) {
-        guard SharedInputReceiver.canUseDesktop,
+    private func beginReceivingSharedInput(lockOnly: Bool, _ complete: @escaping (SharedInputProtocol.Result) -> Void) {
+        guard SharedInputReceiver.canControl(lockOnly: lockOnly),
               let screen = receivingScreen(),
               let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         else {
@@ -795,8 +863,16 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             complete(.needsPermission)
             return
         }
-        let inputReceiver = SharedInputReceiver(display: display)
+        let inputReceiver = SharedInputReceiver(display: display, lockOnly: lockOnly)
         sharedInputReceiver = inputReceiver
+        if lockOnly {
+            complete(.active)
+            DispatchQueue.main.asyncAfter(deadline: .now()+90) { [weak self, weak inputReceiver] in
+                guard let self, let inputReceiver, self.sharedInputReceiver === inputReceiver else { return }
+                self.receiver?.revokeSharedInput()
+            }
+            return
+        }
         window.orderOut(nil)
         launchSession?.publishState("receiving-shared-input")
         if persistentCombinedVideo, let viewer {
@@ -812,6 +888,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func disconnect() {
+        screens.cancelPreparation()
         explicitDisconnect = true
         reconnectTarget = nil
         failedRoutes.removeAll()
@@ -897,6 +974,15 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         session.onSample = { [weak self] sample, acknowledge in
             self?.showVideo(sample, acknowledge: acknowledge)
         }
+        receiverScreen.suspendWake = { [weak self] in self?.viewer?.setPowerSuspended($0) }
+        receiverScreen.releaseInput = { [weak session] in session?.revokeSharedInput() }
+        receiverScreen.onChange = { [weak self, weak session] state in
+            if self?.sharedInputReceiver?.lockOnly == true && !state.contains(.locked) {
+                session?.revokeSharedInput()
+            }
+            session?.reportScreen(state)
+        }
+        session.onScreenCommand = { [weak self] in self?.receiverScreen.handle($0) }
         session.onPointerMode = { [weak self] separate in
             self?.connected = true
             self?.show("")
@@ -908,9 +994,9 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             guard let self, self.persistentCombinedVideo else { return }
             self.viewer?.slideDesktop(by: fraction, controlling: self.sharedInputReceiver != nil)
         }
-        session.onSharedInputStart = { [weak self] complete in
+        session.onSharedInputStart = { [weak self] lockOnly, complete in
             guard let self else { complete(.unavailable); return }
-            self.beginReceivingSharedInput(complete)
+            self.beginReceivingSharedInput(lockOnly: lockOnly, complete)
         }
         session.onSharedInputEvent = { [weak self] event in
             guard let self, let input = self.sharedInputReceiver else { return }
@@ -930,6 +1016,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             }
         }
         session.onIdle = { [weak self] reason in
+            self?.receiverScreen.stop()
             self?.persistentCombinedVideo = false
             self?.dismissVideo()
             self?.generated = ""
@@ -940,6 +1027,7 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         }
         session.onStop = { [weak self] reason in
             guard let self else { return }
+            self.receiverScreen.stop()
             self.receiver = nil
             self.persistentCombinedVideo = false
             self.dismissVideo()
@@ -1484,7 +1572,14 @@ final class VideoWindow: NSPanel, NSWindowDelegate {
         }
     }
 
+    private var powerSuspended = false
+    func setPowerSuspended(_ blocked: Bool) {
+        guard blocked != powerSuspended else { return }
+        powerSuspended = blocked
+        if blocked { displayWake.stop() } else { startKeepingDisplayAwake() }
+    }
     private func startKeepingDisplayAwake() {
+        guard !powerSuspended, ScreenState.current.intersection([.locked, .asleep]).isEmpty else { return }
         if !isClosing, isKeyWindow, isVisible, hasPicture, presentationMode != nil {
             displayWake.start()
         }

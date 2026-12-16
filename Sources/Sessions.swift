@@ -33,7 +33,7 @@ final class HostSession {
 
     var onAudioReady: (() -> Void)?
     func forwardAudio(_ data: Data, target: Double, gain: UInt8) {
-        guard !stopped, canPlayAudio else { return }
+        guard !stopped, !powerPaused, canPlayAudio else { return }
         speaker?.forward(data, target: target, gain: gain)
     }
 
@@ -78,6 +78,11 @@ final class HostSession {
         guard !stopped, verifiedFilePeer?.supportsDiskSync == true,
               let payload = try? JSONEncoder().encode(names), payload.count <= 16384 else { return }
         sendSharedInputPacket(Data([36]) + payload)
+    }
+    var onScreen: ((ScreenState) -> Void)?
+    func screen(_ cmd: ScreenCommand) {
+        guard !stopped, deliveredFirstFrame, verifiedFilePeer?.supportsScreenControl == true else { return }
+        sendSharedInputPacket(Data([38, cmd.rawValue]))
     }
     var verifiedFilePeer: NearbyReceiver? { trustedConnection ? filePeer : nil }
     private var sharedInputActive = false
@@ -265,6 +270,12 @@ final class HostSession {
                 try authenticate(data)
             } else {
                 let plaintext = try cipher?.open(data)
+                if let plaintext, plaintext.first == 39 {
+                    if plaintext.count == 2, deliveredFirstFrame, verifiedFilePeer?.supportsScreenControl == true {
+                        onScreen?(ScreenState(rawValue: plaintext[1]))
+                    }
+                    return
+                }
                 if let plaintext, plaintext.first == 37, verifiedFilePeer?.supportsDiskSync == true {
                     if plaintext.count <= 32768, let state = try? JSONDecoder().decode([String: Bool].self, from: plaintext.dropFirst()) {
                         onDisks?(state)
@@ -443,7 +454,16 @@ final class HostSession {
         }
     }
 
+    private var desktopPaused = false
+    private var powerPaused = false
+    func setPowerPaused(_ paused: Bool) {
+        guard paused != powerPaused else { return }
+        powerPaused = paused
+        setVideoOutputPaused(desktopPaused)
+    }
     func setVideoOutputPaused(_ paused: Bool) {
+        desktopPaused = paused
+        let paused = desktopPaused || powerPaused
         source?.setVideoOutputPaused(paused)
         pointer?.setBoundaryOnly(paused)
     }
@@ -467,11 +487,11 @@ final class HostSession {
                                     UInt8(distance >> 8), UInt8(truncatingIfNeeded: distance)]))
     }
 
-    func requestSharedInput(_ active: Bool, videoPaused: Bool = false) {
+    func requestSharedInput(_ active: Bool, videoPaused: Bool = false, lockOnly: Bool = false) {
         guard canShareInput else { return }
         if !active { sharedInputActive = false }
         let start: UInt8 = videoPaused && peerSupportsResumeFrame ? SharedInputProtocol.controlWithResumeFrame : 1
-        sendSharedInputPacket(Data([SharedInputProtocol.request, active ? start : 0]))
+        sendSharedInputPacket(Data([SharedInputProtocol.request, active ? (lockOnly ? SharedInputProtocol.lockControl : start) : 0]))
     }
 
     func sendSharedInput(_ event: SharedInputEvent) {
@@ -538,7 +558,7 @@ final class ReceiverSession {
     private var combinedVideo = false
     private(set) var resumeWithKeyframe = false
     var onDesktopSlide: ((CGFloat) -> Void)?
-    var onSharedInputStart: ((@escaping (SharedInputProtocol.Result) -> Void) -> Void)?
+    var onSharedInputStart: ((Bool, @escaping (SharedInputProtocol.Result) -> Void) -> Void)?
     var onSharedInputEvent: ((SharedInputEvent) -> Void)?
     var onSharedInputStop: ((Bool) -> Void)?
     private var separatePointer = false
@@ -757,6 +777,11 @@ final class ReceiverSession {
                 return
             }
             deliverMove()
+            if plaintext.first == 38 {
+                if trustedConnection, mode.supportsTrustedInput, receivedFirstFrame, plaintext.count == 2,
+                   let command = ScreenCommand(rawValue: plaintext[1]) { onScreenCommand?(command) }
+                return
+            }
             if plaintext.first == 36 {
                 guard trustedConnection, receivedFirstFrame, mode == .wifi || mode == .thunderbolt,
                       plaintext.count <= 16385,
@@ -849,7 +874,8 @@ final class ReceiverSession {
         }
         if plaintext.first == SharedInputProtocol.request {
             let sync = combinedVideo && plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.controlWithResumeFrame])
-            guard plaintext.count == 2, plaintext[1] <= 1 || sync else {
+            let lockOnly = combinedVideo && plaintext == Data([SharedInputProtocol.request, SharedInputProtocol.lockControl])
+            guard plaintext.count == 2, plaintext[1] <= 1 || sync || lockOnly else {
                 throw ConnectionProblem("键鼠控制请求无效。")
             }
             if plaintext[1] == 0 {
@@ -865,8 +891,8 @@ final class ReceiverSession {
                     try sendSharedInputResult(.unavailable, to: peer)
                     return
                 }
-                resumeWithKeyframe = sync
-                onSharedInputStart { [weak self, weak peer] result in
+                resumeWithKeyframe = sync || lockOnly
+                onSharedInputStart(lockOnly) { [weak self, weak peer] result in
                     guard let self, let peer, self.peer === peer, self.sharedInputRequest == request else { return }
                     self.sharedInputRequest = nil
                     self.sharedInputActive = result == .active
@@ -883,6 +909,13 @@ final class ReceiverSession {
                 onSharedInputEvent?(event)
             }
         }
+    }
+
+    var onScreenCommand: ((ScreenCommand) -> Void)?
+    func reportScreen(_ state: ScreenState) {
+        guard let peer, trustedConnection, mode.supportsTrustedInput, receivedFirstFrame,
+              let packet = try? cipher?.seal(Data([39, state.rawValue])) else { return }
+        peer.send(packet)
     }
 
     func revokeSharedInput() {

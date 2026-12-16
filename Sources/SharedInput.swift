@@ -23,6 +23,7 @@ enum SharedInputProtocol {
     static let request: UInt8 = 5
     static let event: UInt8 = 6
     static let response: UInt8 = 7
+    static let lockControl: UInt8 = 250
     static let prepareCombined: UInt8 = 3
     static let controlWithResumeFrame: UInt8 = 5
 
@@ -654,14 +655,16 @@ final class SharedInputReceiver {
     private var scrolling = false
     private var momentum = false
 
-    static var canUseDesktop: Bool {
+    let lockOnly: Bool
+    static func canControl(lockOnly: Bool) -> Bool {
         guard let session = CGSessionCopyCurrentDictionary() as NSDictionary?,
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
-              session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
+              (session["CGSSessionScreenIsLocked"] as? Bool == true) == lockOnly else { return false }
         return true
     }
 
-    init(display: CGDirectDisplayID) {
+    init(display: CGDirectDisplayID, lockOnly: Bool = false) {
+        self.lockOnly = lockOnly
         self.display = display
         source?.localEventsSuppressionInterval = 0
     }
@@ -671,7 +674,7 @@ final class SharedInputReceiver {
             suspended = true
             setInteractive(false)
             releaseAll()
-            if Self.canUseDesktop { NSCursor.setHiddenUntilMouseMoves(true) }
+            if !lockOnly && Self.canControl(lockOnly: false) { NSCursor.setHiddenUntilMouseMoves(true) }
             return
         }
         if input.kind == .resume {
@@ -680,7 +683,7 @@ final class SharedInputReceiver {
             return
         }
         guard !suspended else { return }
-        guard Self.canUseDesktop else {
+        guard Self.canControl(lockOnly: lockOnly) else {
             setInteractive(false)
             releaseAll()
             return
@@ -751,7 +754,7 @@ final class SharedInputReceiver {
             scrolling = false
             momentum = false
         }
-        guard Self.canUseDesktop else { return }
+        guard Self.canControl(lockOnly: lockOnly) else { return }
         if scrolling || momentum {
             let stop = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                wheel1: 0, wheel2: 0, wheel3: 0)

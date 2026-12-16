@@ -70,6 +70,7 @@ struct NearbyReceiver: Equatable {
     let supportsPersistentVideo: Bool
     let supportsDesktopSlide: Bool
     let supportsCompactMove: Bool
+    let supportsScreenControl: Bool
     let supportsDiskSync: Bool
     let supportsBrightness: Bool
     let supportsAudio: Bool
@@ -90,6 +91,7 @@ struct NearbyReceiver: Equatable {
             record["compact-move"] = "1"
             if mode.allowsSpeakerSync { record["speaker-v1"] = "1" }
             if PanelBacklight.read() != nil { record["backlight-v1"] = "1" }
+            record["screen-v1"] = "1"
             record["disk-sync-v1"] = "1"
             record["resume-frame"] = "1"
         }
@@ -99,7 +101,7 @@ struct NearbyReceiver: Equatable {
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
          wiredID: UUID? = nil, supportsSharedInput: Bool = false,
          supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false,
-         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false, supportsDiskSync: Bool = false) {
+         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false, supportsDiskSync: Bool = false, supportsScreenControl: Bool = false) {
         self.name = name
         self.address = address
         self.port = port
@@ -108,6 +110,7 @@ struct NearbyReceiver: Equatable {
         self.supportsSharedInput = self.wiredID != nil && supportsSharedInput
         self.supportsCompactMove = self.supportsSharedInput && supportsCompactMove
         self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
+        self.supportsScreenControl = self.wiredID != nil && supportsScreenControl
         self.supportsDiskSync = self.wiredID != nil && supportsDiskSync
         self.supportsBrightness = self.wiredID != nil && supportsBrightness
         self.supportsAudio = mode.allowsSpeakerSync && self.wiredID != nil && supportsAudio
@@ -138,7 +141,8 @@ struct NearbyReceiver: Equatable {
                   supportsResumeFrame: record.getEntry(for: "resume-frame") == .string("1"),
                   supportsAudio: record.getEntry(for: "speaker-v1") == .string("1"),
                   supportsBrightness: record.getEntry(for: "backlight-v1") == .string("1"),
-                  supportsDiskSync: record.getEntry(for: "disk-sync-v1") == .string("1"))
+                  supportsDiskSync: record.getEntry(for: "disk-sync-v1") == .string("1"),
+                  supportsScreenControl: record.getEntry(for: "screen-v1") == .string("1"))
     }
 }
 #endif
