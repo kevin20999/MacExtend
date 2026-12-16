@@ -70,6 +70,47 @@ final class SpeakerOutput {
     func stop() { engine.stop() }
 }
 
+enum SpeakerPCM {
+    // Preserve L/R at unity. Fold centre, LFE and paired surrounds only when
+    // present. Bound both channels together to preserve the stereo image.
+    static func stereo(_ buffers: UnsafeMutableAudioBufferListPointer, channels: Int) -> Data? {
+        guard channels == 2 || channels == 8, let first = buffers.first,
+              let bytes = first.mData, first.mDataByteSize > 0 else { return nil }
+        let packed = buffers.count == 1 && first.mNumberChannels == channels
+        let stride = packed ? channels : 1
+        guard Int(first.mDataByteSize) % (4 * stride) == 0 else { return nil }
+        let count = Int(first.mDataByteSize) / (4 * stride)
+        if packed && channels == 2 { return Data(bytes: bytes, count: count * 8) }
+        guard packed || (buffers.count == channels && buffers.allSatisfy({
+            $0.mNumberChannels == 1 && $0.mData != nil && $0.mDataByteSize == first.mDataByteSize
+        })) else { return nil }
+        return withUnsafeTemporaryAllocation(of: UnsafePointer<Float>.self, capacity: channels) { source in
+            for i in 0..<channels {
+                source[i] = UnsafePointer(buffers[packed ? 0 : i].mData!.assumingMemoryBound(to: Float.self) + (packed ? i : 0))
+            }
+            var data = Data(count: count * 8)
+            data.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Float.self)
+                for i in 0..<count {
+                    let j = i * stride
+                    var l = source[0][j], r = source[1][j]
+                    if channels == 8 {
+                        let middle = source[2][j] * 0.70710678 + source[3][j] * 0.5
+                        l += middle + (source[4][j] + source[6][j]) * 0.70710678
+                        r += middle + (source[5][j] + source[7][j]) * 0.70710678
+                        let peak = max(1, abs(l), abs(r))
+                        l /= peak
+                        r /= peak
+                    }
+                    dst[i*2] = l
+                    dst[i*2+1] = r
+                }
+            }
+            return data
+        }
+    }
+}
+
 @available(macOS 14.2, *)
 final class SystemSound {
     private var tap: AudioObjectID = 0
@@ -84,11 +125,6 @@ final class SystemSound {
         var size: UInt32 = 4
         try check(AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 4, &pid, &size, &own))
         guard own != 0 else { throw ConnectionProblem("无法隔离本机播放声音。") }
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [own])
-        description.name = "Mac 扩展屏"
-        description.isPrivate = true
-        description.muteBehavior = .mutedWhenTapped
-        try check(AudioHardwareCreateProcessTap(description, &tap))
         var output: AudioObjectID = 0
         address.mSelector = kAudioHardwarePropertyDefaultOutputDevice
         try check(AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &output))
@@ -97,6 +133,21 @@ final class SystemSound {
         address.mSelector = kAudioDevicePropertyDeviceUID
         try check(AudioObjectGetPropertyData(output, &address, 0, nil, &size, &deviceUID))
         guard let uid = deviceUID?.takeRetainedValue() else { throw ConnectionProblem("未找到音频输出。") }
+        // Global stereo mixdown attenuates ordinary stereo on the eight-channel
+        // Studio Display. Capture its output stream before that mixdown.
+        var stream = AudioStreamBasicDescription()
+        var streamKey = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
+        var bytes = UInt32(MemoryLayout.size(ofValue: stream))
+        let direct = AudioObjectGetPropertyData(output, &streamKey, 0, nil, &bytes, &stream) == noErr
+            && stream.mChannelsPerFrame == 8 && (uid as String).contains("Studio Display")
+        let description = direct
+            ? CATapDescription(excludingProcesses: [own], deviceUID: uid as String, stream: 0)
+            : CATapDescription(stereoGlobalTapButExcludeProcesses: [own])
+        description.name = "Mac 扩展屏"
+        description.isPrivate = true
+        description.muteBehavior = .mutedWhenTapped
+        try check(AudioHardwareCreateProcessTap(description, &tap))
         let config: [String: Any] = [
             kAudioAggregateDeviceMainSubDeviceKey: uid,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: uid]],
@@ -110,29 +161,15 @@ final class SystemSound {
         size = UInt32(MemoryLayout.size(ofValue: format))
         address.mSelector = kAudioTapPropertyFormat
         try check(AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format))
-        guard format.mSampleRate == 48000, format.mChannelsPerFrame == 2,
+        guard format.mSampleRate == 48000, (format.mChannelsPerFrame == 2 || (direct && format.mChannelsPerFrame == 8)),
               format.mBitsPerChannel == 32, format.mFormatFlags & kAudioFormatFlagIsFloat != 0 else {
             throw ConnectionProblem("请将主机音频输出设为 48 kHz 立体声。")
         }
+        let channels = Int(format.mChannelsPerFrame)
         let queue = DispatchQueue(label: "MacExtend.systemSound", qos: .userInteractive)
         try check(AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, input, timestamp, _, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-            guard let left = buffers.first, let bytes = left.mData, left.mDataByteSize > 0 else { return }
-            let data: Data
-            if buffers.count == 1 && left.mNumberChannels == 2 {
-                data = Data(bytes: bytes, count: Int(left.mDataByteSize))
-            } else if buffers.count == 2, let right = buffers[1].mData, buffers[1].mDataByteSize == left.mDataByteSize {
-                let frames = Int(left.mDataByteSize) / 4
-                var interleaved = Data(count: frames * 8)
-                interleaved.withUnsafeMutableBytes { raw in
-                    let stereo = raw.bindMemory(to: Float.self)
-                    for i in 0..<frames {
-                        stereo[2*i] = bytes.assumingMemoryBound(to: Float.self)[i]
-                        stereo[2*i+1] = right.assumingMemoryBound(to: Float.self)[i]
-                    }
-                }
-                data = interleaved
-            } else { return }
+            guard let data = SpeakerPCM.stereo(buffers, channels: channels) else { return }
             let time = AVAudioTime.seconds(forHostTime: timestamp.pointee.mHostTime)
             receive(data, time)
         })

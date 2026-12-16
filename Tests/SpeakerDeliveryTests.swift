@@ -3,6 +3,29 @@ import AVFoundation
 @main
 enum SpeakerDeliveryTests {
     static func main() {
+        func converted(_ samples: [Float], channels: Int, planar: Bool) -> [Float] {
+            let buffers = AudioBufferList.allocate(maximumBuffers: planar ? channels : 1)
+            defer { free(buffers.unsafeMutablePointer) }
+            var values = samples
+            return values.withUnsafeMutableBytes { raw in
+                let n = planar ? channels : 1
+                buffers.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(n)
+                for i in 0..<n {
+                    buffers[i] = AudioBuffer(mNumberChannels: UInt32(channels/n),
+                        mDataByteSize: UInt32(raw.count/n), mData: raw.baseAddress! + i * (raw.count/n))
+                }
+                return SpeakerPCM.stereo(buffers, channels: channels)!.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            }
+        }
+        let stereo: [Float] = [0.25,-0.5,0.75,-1]
+        let silent = [Float](repeating: 0, count: 12)
+        precondition(converted(stereo, channels: 2, planar: false) == stereo)
+        precondition(converted([0.25,0.75,-0.5,-1]+silent, channels: 8, planar: true) == stereo)
+        precondition(converted([0.25,-0.5,0,0,0,0,0,0,0.75,-1,0,0,0,0,0,0], channels: 8, planar: false) == stereo)
+        precondition(converted([Float](repeating: 1, count: 8), channels: 8, planar: true) == [1,1])
+        let center = converted([0,0,1,0,0,0,0,0], channels: 8, planar: false)
+        precondition(center[0] == center[1] && center[0] > 0.7)
+        print("PASS packed and planar stereo unity, surround peak and centre")
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 0) == 0)
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 0.5) == 17)
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 1) == 34)
