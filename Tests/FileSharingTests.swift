@@ -30,6 +30,13 @@ import SwiftUI
         precondition(!files.automatic(id))
         for url in [one, two, one] { files.record(url, volumes: volumes) }
         precondition(files.folders(id) == [share.name, "移动硬盘"])
+        prefs.set(["文稿": share.name + "/Documents", "错误": share.name + "/../Other",
+                   "其他": "旧目录", "外接": "移动硬盘"], forKey: "MacExtend.smb." + id.uuidString + ".shortcuts")
+        let quick = files.mountedShortcuts(id, volumes: volumes)
+        precondition(quick.count == 2 && quick["文稿"]?.path == "/Volumes/One/Documents")
+        precondition(files.mountedShortcuts(id, volumes: [share.name: one])["外接"] == nil)
+        precondition(files.mountedShortcuts(UUID(), volumes: volumes).isEmpty)
+        print("PASS mounted shortcuts, path validation, removed drives and device isolation")
         precondition(files.autoTargets(receiver(.wifi), authenticated: nil, mounted: []).isEmpty)
         precondition(files.autoTargets(receiver(.wifi), authenticated: UUID(), mounted: []).isEmpty)
         precondition(files.autoTargets(receiver(.usb), authenticated: id, mounted: []).isEmpty)

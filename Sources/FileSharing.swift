@@ -231,22 +231,34 @@ final class FileSharing: ObservableObject {
         active?.wiredID == id && previous?[name] == false
     }
 
+    // Resolve only saved shortcuts against the current mount table. No network I/O in the view.
+    private func shortcutPaths(_ id: UUID) -> [String: [String]] {
+        let links = prefs.dictionary(forKey: key(id) + ".shortcuts") as? [String: String] ?? [:]
+        let shares = Set(folders(id))
+        return links.mapValues { $0.components(separatedBy: "/") }.filter { label, parts in
+            guard let name = parts.first, shares.contains(name) else { return false }
+            return ([label] + parts).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
+        }
+    }
+
+    func mountedShortcuts(_ id: UUID, volumes: [String: URL]) -> [String: URL] {
+        shortcutPaths(id).compactMapValues { parts in
+            guard let name = parts.first, !unavailable(name, id: id), let root = volumes[name] else { return nil }
+            return parts.dropFirst().reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
+        }
+    }
+
     private func refreshLinks() {
         guard let device = active, let id = device.wiredID,
               let server = SMBShare(device.address, ""),
-              let root = prefs.string(forKey: key(id) + ".shortcutFolder"),
-              let links = prefs.dictionary(forKey: key(id) + ".shortcuts") as? [String: String] else { return }
+              let root = prefs.string(forKey: key(id) + ".shortcutFolder") else { return }
         let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(root, isDirectory: true)
         guard !root.isEmpty, root != ".", root != "..", !root.contains("/"),
               (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
-        let volumes = server.volumes()
-        for (label, path) in links {
-            let components = path.components(separatedBy: "/")
-            guard let name = components.first, folders(id).contains(name),
-                  ([label] + components).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else { continue }
+        let targets = mountedShortcuts(id, volumes: server.volumes())
+        for label in shortcutPaths(id).keys {
             let link = folder.appendingPathComponent(label, isDirectory: false)
-            let target = volumes[name].map { ([$0.path] + components.dropFirst()).joined(separator: "/") }
-            Self.syncLink(link, target: previous?[name] == false ? nil : target, prefs: prefs, key: key(id) + ".link." + label)
+            Self.syncLink(link, target: targets[label]?.path, prefs: prefs, key: key(id) + ".link." + label)
         }
     }
 
@@ -282,22 +294,37 @@ struct FileSharingRow: View {
         if let id = device.wiredID, let server = SMBShare(device.address, "") {
             let volumes = server.volumes()
             let saved = files.folders(id)
-            VStack(spacing: 10) {
+            let shortcuts = authenticated ? files.mountedShortcuts(id, volumes: volumes) : [:]
+            VStack(alignment: .leading, spacing: 14) {
+                Label(device.name + " 的文件", systemImage: "externaldrive")
+                    .font(.system(size: 18, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(files.notice.isEmpty ? (volumes.isEmpty ?
+                    (saved.isEmpty ? "在访达中登录并选择磁盘，下次可自动挂载。" : "已记住 " + saved.joined(separator: "、")) :
+                    "已挂载 " + volumes.keys.sorted().joined(separator: "、")) : files.notice)
+                    .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(shortcuts.keys.sorted(), id: \.self) { label in
+                    Button {
+                        let current = files.mountedShortcuts(id, volumes: server.volumes())
+                        guard let target = current[label], target == shortcuts[label] else {
+                            files.notice = "该目录已断开，请重新挂载。"
+                            return
+                        }
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: target.path)
+                    } label: {
+                        HStack {
+                            Label(label, systemImage: "folder")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundColor(.secondary)
+                        }.frame(height: 26).contentShape(Rectangle())
+                    }.buttonStyle(PlainButtonStyle())
+                }
                 Divider()
                 HStack(spacing: 12) {
-                    Image(systemName: "externaldrive").frame(width: 30)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(device.name + " 的文件").font(.headline).lineLimit(1)
-                        Text(files.notice.isEmpty ? (volumes.isEmpty ?
-                            (saved.isEmpty ? "在访达登录并选择磁盘，记住选择以便下次自动挂载" : "已记住 " + saved.joined(separator: "、")) :
-                            "已挂载 " + volumes.keys.sorted().joined(separator: "、")) : files.notice)
-                            .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
-                    }
-                    Spacer()
                     if !saved.isEmpty {
                         Toggle("自动挂载", isOn: Binding(get: { files.automatic(id) },
                             set: { files.setAutomatic($0, id: id) }))
                     }
+                    Spacer()
                     if volumes.isEmpty && saved.isEmpty {
                         Button("在访达中打开") { choose() }
                     } else {

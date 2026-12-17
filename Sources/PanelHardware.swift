@@ -1,74 +1,101 @@
 import SwiftUI
 
 struct PanelKey: ButtonStyle {
-    enum Kind { case normal, blue, pressed }
-    var kind: Kind = .normal
-    var height: CGFloat = 48
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
+
     func makeBody(configuration: Configuration) -> some View {
-        let down = configuration.isPressed || kind == .pressed
-        let dark = scheme == .dark
-        let face = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let normal = [Color(white: dark ? 0.33 : 1), Color(white: dark ? 0.21 : 0.91)]
-        let colors = kind == .blue ? [Color(red:0.14,green:0.55,blue:1), Color(red:0.01,green:0.31,blue:0.92)] :
-            kind == .pressed ? [Color.blue.opacity(0.22), Color.blue.opacity(0.09)] : normal
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
         return configuration.label
-            .font(.system(size: height > 55 ? 20 : 16, weight: .semibold))
-            .lineLimit(1).minimumScaleFactor(0.72).padding(.horizontal, 9)
-            .frame(maxWidth: .infinity).frame(height: height - 3)
-            .foregroundColor(kind == .blue ? .white : kind == .pressed ? .blue : .primary)
-            .background(face.fill(LinearGradient(gradient: Gradient(colors: colors),startPoint:.top,endPoint:.bottom)))
-            .overlay(face.strokeBorder(Color.white.opacity(dark ? 0.16 : 0.7),lineWidth: 1).padding(1))
-            .overlay(face.strokeBorder(kind == .pressed ? Color.blue.opacity(0.55) : Color.black.opacity(0.22)))
-            .background(face.fill(kind == .blue ? Color.blue : Color(white: dark ? 0.12 : 0.76)).offset(y: down ? 0 : 2))
-            .shadow(color: Color.black.opacity(down ? 0.03 : 0.18),radius: down ? 1 : 3,y: down ? 0 : 3)
-            .offset(y: down ? 2 : 0).contentShape(Rectangle())
-            .opacity(enabled ? 1 : 0.52).animation(.easeOut(duration: 0.11),value:down)
+            .font(.system(size: 17, weight: .semibold))
+            .lineLimit(1).truncationMode(.middle).padding(.horizontal, 12)
+            .frame(maxWidth: .infinity).frame(height: 54)
+            .foregroundColor(.white)
+            .background(shape.fill(LinearGradient(gradient: Gradient(colors:
+                [Color(red:0.06,green:0.45,blue:0.97),Color(red:0.03,green:0.35,blue:0.87)]), startPoint:.top,endPoint:.bottom)))
+            .overlay(shape.strokeBorder(Color.black.opacity(0.10)))
+            .shadow(color: Color.blue.opacity(0.13), radius: 4, y: 2)
+            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.45)
+            .contentShape(shape)
     }
 }
 
-struct PanelLaptop: View {
-    var connected: Bool
-    var locked: Bool
-    var asleep: Bool
-    var local: Bool
-    var width: CGFloat
-    var body: some View {
-        let hue = local ? Color.purple : Color.blue
-        let silver = Gradient(colors: [.gray,.white,.gray,Color(white:0.9),.gray])
-        return ZStack(alignment: .bottom) {
-            ZStack {
-                LinearGradient(gradient: Gradient(colors:[.black,hue,Color(white:0.85)]),startPoint:.bottomLeading,endPoint:.topTrailing)
-                ForEach(0..<3) { index in
-                    Path { p in
-                        let y = width * (0.06 + CGFloat(index)*0.11)
-                        p.move(to: CGPoint(x:0,y:width*0.49))
-                        p.addCurve(to: CGPoint(x:width*0.8,y:y),control1:CGPoint(x:width*0.45,y:width*0.38),control2:CGPoint(x:width*0.45,y:y))
-                        p.addLine(to:CGPoint(x:width,y:width))
-                        p.addLine(to:CGPoint(x:0,y:width))
-                    }.fill(LinearGradient(gradient:Gradient(colors:[hue,.black]),startPoint:.topLeading,endPoint:.bottomTrailing))
-                }
-                Color.black.opacity(asleep ? 1 : locked ? 0.78 : connected ? 0 : 0.63)
-                if locked { Image(systemName:"lock").font(.system(size:width*0.15,weight:.medium)).foregroundColor(.white).shadow(color:.white,radius:6) }
-            }.frame(width:width*0.78,height:width*0.49)
-            .clipShape(RoundedRectangle(cornerRadius:5))
-            .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.black,lineWidth:width*0.019))
-            .overlay(RoundedRectangle(cornerRadius:5).stroke(Color.gray,lineWidth:1))
-            .padding(.bottom,width*0.055)
-            Path { p in
-                p.move(to:CGPoint(x:0,y:width*0.05))
-                p.addLine(to:CGPoint(x:width*0.11,y:0))
-                p.addLine(to:CGPoint(x:width*0.89,y:0))
-                p.addLine(to:CGPoint(x:width,y:width*0.05))
-                p.closeSubpath()
-            }.fill(Color(white:0.64)).frame(height:width*0.05)
-            .overlay(RoundedRectangle(cornerRadius:1).fill(Color(white:0.18)).frame(width:width*0.69,height:width*0.019).offset(y:-width*0.009))
-            .padding(.bottom,width*0.018)
-            Capsule().fill(LinearGradient(gradient:silver,startPoint:.leading,endPoint:.trailing))
-                .frame(height:width*0.022).shadow(color:.black.opacity(0.4),radius:2,y:2)
-        }.frame(width:width).accessibilityHidden(true)
+struct PanelDevice: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let family: MacFamily
+    let connected: Bool
+    let locked: Bool
+    let asleep: Bool
+    let local: Bool
+
+    // Geometry in points on the 146pt high artwork.
+    private var panel: CGRect? {
+        switch family {
+        case .air: return CGRect(x:28,y:5,width:198,height:130)
+        case .pro, .book: return CGRect(x:29,y:5,width:196,height:126)
+        case .imac: return CGRect(x:14.5,y:6,width:183,height:88)
+        default: return nil
+        }
     }
+
+    private var width: CGFloat {
+        switch family {
+        case .air, .pro, .book: return 254
+        default: return 212
+        }
+    }
+
+    private var symbol: String { locked ? "lock.fill" : "moon.fill" }
+
+    var body: some View {
+        ZStack {
+            if let frame = DeviceArt.images[family.rawValue] {
+                Image(nsImage: frame).resizable().interpolation(.high)
+            } else {
+                Image(systemName: family == .tower ? "macpro.gen3" : "desktopcomputer")
+                    .font(.system(size:100,weight:.light)).foregroundColor(.secondary)
+            }
+            if let rect = panel {
+                ZStack {
+                    Color.black
+                    HStack(spacing:0) {
+                        ForEach(["Day", "Dusk"],id:\.self) { key in
+                            if let image = DeviceArt.images[key] {
+                                Image(nsImage:image).resizable().frame(width:rect.width,height:rect.height)
+                            }
+                        }
+                    }
+                    .offset(x: (local ? -1 : 1) * rect.width/2)
+                    .animation(reduceMotion ? nil : .easeInOut(duration:0.28),value:local)
+                    .opacity(asleep ? 0 : locked ? 0.32 : connected ? 1 : 0.7)
+                    if locked { Image(systemName:symbol).font(.system(size:27)).foregroundColor(.white) }
+                    if family == .pro || family == .air {
+                        VStack { RoundedRectangle(cornerRadius:2).frame(width:27,height:5).foregroundColor(.black); Spacer() }
+                    }
+                }
+                .frame(width:rect.width,height:rect.height)
+                .clipShape(RoundedRectangle(cornerRadius:family == .imac ? 1 : 4))
+                .position(x:rect.midX,y:rect.midY)
+            } else if asleep || locked {
+                Image(systemName:symbol).font(.system(size:22)).foregroundColor(.white)
+                    .frame(width:45,height:45).background(Color.black.opacity(0.8)).clipShape(Circle())
+            }
+        }
+        .frame(width:width,height:146)
+        .shadow(color:Color.black.opacity(0.12),radius:5,y:5)
+        .accessibilityHidden(true)
+    }
+}
+
+private enum DeviceArt {
+    static let images: [String:NSImage] = {
+        var result = [String:NSImage]()
+        for key in MacFamily.allCases.map(\.rawValue) + ["Day","Dusk"] {
+            if let url = Bundle.main.url(forResource:key,withExtension:"png",subdirectory:"Devices") {
+                result[key] = NSImage(contentsOf:url)
+            }
+        }
+        return result
+    }()
 }
 
 struct PanelFader: View {

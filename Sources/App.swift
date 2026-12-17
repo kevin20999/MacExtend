@@ -308,10 +308,10 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func changeRole() {
         if isReceiver { mixer.stop() } else { mixer.start() }
-        let minimum: CGFloat = isReceiver ? 640 : 475
+        let minimum: CGFloat = isReceiver ? 640 : 454
         window.contentMinSize = NSSize(width: minimum, height: 486)
-        window.setContentSize(NSSize(width: isReceiver ? 701 : 500,
-                                     height: min(isReceiver ? 520 : 600, window.screen?.visibleFrame.height ?? 600)))
+        window.setContentSize(NSSize(width: isReceiver ? 701 : 464,
+                                     height: min(isReceiver ? 520 : 540, window.screen?.visibleFrame.height ?? 540)))
         if isReceiver {
             linkClock?.invalidate()
             reconnectTarget = nil
@@ -844,9 +844,9 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             sharedInputWindow?.selectExtensionSpace()
             closeSharedInputWindow()
             if result == .needsPermission {
-                show("首次使用需在 Intel 上批准辅助功能。批准后再试。")
+                show("首次使用需在另一台 Mac 上批准辅助功能。批准后再试。")
             } else {
-                show("请解锁 Intel 后重试。")
+                show("请解锁另一台 Mac 后重试。")
             }
         }
     }

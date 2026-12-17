@@ -29,6 +29,8 @@ done
 
 cp Info.plist "$app/Contents/Info.plist"
 cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+mkdir -p "$app/Contents/Resources/Devices"
+cp Assets/Devices/*.png "$app/Contents/Resources/Devices/"
 xcrun lipo -create "$build_dir/MacExtend-arm64" "$build_dir/MacExtend-x86_64" -output "$executable"
 
 if [[ -n "${MAC_EXTEND_SIGN_IDENTITY:-}" ]]; then

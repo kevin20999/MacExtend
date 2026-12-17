@@ -60,6 +60,7 @@ struct NumericExchange {
 #if os(macOS)
 struct NearbyReceiver: Equatable {
     static let serviceType = "_macextend._tcp"
+    let profile: MacProfile
     let name: String
     let address: IPv4Address
     let port: NWEndpoint.Port
@@ -82,7 +83,8 @@ struct NearbyReceiver: Equatable {
     }
 
     static func record(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> [String: String] {
-        var record = ["ip": address.ip.debugDescription, "port": String(port.rawValue), "link": mode.rawValue]
+        let profile = MacProfile.local
+        var record = ["mac-family": profile.family.rawValue, "mac-display": profile.display.rawValue, "ip": address.ip.debugDescription, "port": String(port.rawValue), "link": mode.rawValue]
         if mode.supportsTrustedInput {
             record["wired-id"] = WiredTrust.receiverID.uuidString
             record["shared-input"] = "1"
@@ -99,9 +101,10 @@ struct NearbyReceiver: Equatable {
     }
 
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
-         wiredID: UUID? = nil, supportsSharedInput: Bool = false,
+         profile: MacProfile = .unknown, wiredID: UUID? = nil, supportsSharedInput: Bool = false,
          supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false,
          supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false, supportsDiskSync: Bool = false, supportsScreenControl: Bool = false) {
+        self.profile = profile
         self.name = name
         self.address = address
         self.port = port
@@ -133,7 +136,7 @@ struct NearbyReceiver: Equatable {
         let supportsPersistentVideo = record.getEntry(for: "persistent-video") == .string("1")
         let suffix = mode == .usb ? " USB-C" : mode == .thunderbolt ? " TB" : ""
         let displayName = !suffix.isEmpty && name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
-        self.init(name: displayName, address: address, port: port, mode: mode, wiredID: wiredID,
+        self.init(name: displayName, address: address, port: port, mode: mode, profile: MacProfile(record: record), wiredID: wiredID,
                   supportsSharedInput: supportsSharedInput,
                   supportsPersistentVideo: supportsPersistentVideo,
                   supportsDesktopSlide: record.getEntry(for: "desktop-slide") == .string("1"),

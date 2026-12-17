@@ -8,9 +8,27 @@ import Network
             NearbyReceiver(name: "Mac", address: .loopback, port: 1234, mode: link,
                            wiredID: key ?? id, supportsSharedInput: true)
         }
+        for (model, expected) in [("MacBook Air (M4)", MacFamily.air), ("MacBookPro15,1", .pro),
+                                  ("MacBook10,1", .book), ("iMacPro1,1", .imac), ("Mac mini (M4)", .mini),
+                                  ("Mac Studio", .studio), ("MacPro7,1", .tower), ("Mac17,9", .unknown)] {
+            precondition(MacFamily(model: model) == expected)
+        }
+        precondition(MacProfile(record: NWTXTRecord([String:String]())) == .unknown)
+        precondition(MacProfile(record: NWTXTRecord(["mac-family":"future", "mac-display":"?"])) == .unknown)
+        precondition(MacProfile(record: NWTXTRecord(["mac-family":"mini", "mac-display":"absent"])).prefersWindow)
+        precondition(MacProfile(family: .studio, display: .unknown).prefersWindow)
+        precondition(!MacProfile(family: .mini, display: .attached).prefersWindow)
+        precondition(!MacProfile.unknown.prefersWindow)
+        for link in [LinkMode.localNetwork, .thunderbolt, .wifi, .usb, .automatic] {
+            let remote = NearbyReceiver(name: "Not a URL", address: IPv4Address("192.168.0.10")!, port: 1234, mode: link)
+            precondition(remote.desktopURL?.absoluteString == ([.usb, .automatic].contains(link) ? nil : "vnc://192.168.0.10"))
+            precondition(device(link).desktopURL == nil)
+        }
+        print("PASS profiles, display choice, legacy defaults, system desktop URL. Local:", MacProfile.local)
         let address = LocalAddress(interface: "bridge0", ip: .loopback)
         for mode in LinkMode.priority + [.automatic, .localNetwork] {
             let record = NearbyReceiver.record(address: address, port: 1234, mode: mode)
+            precondition(MacProfile(record: NWTXTRecord(record)) == MacProfile.local)
             let legacy = NearbyReceiver(name: "Mac", address: .loopback, port: 1234,
                                         mode: mode, wiredID: id, supportsAudio: true)
             precondition((record["speaker-v1"] == "1") == (mode == .thunderbolt))

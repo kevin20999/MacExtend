@@ -158,9 +158,12 @@ final class USBListener {
         source.resume()
         let label = String((Host.current().localizedName ?? "Mac").prefix(15)) + " USB-C"
         service = NetService(domain: "local.", type: NearbyReceiver.serviceType + ".", name: label, port: Int32(port.rawValue))
+        updateRecord(local)
+        service.publish()
+    }
+    func updateRecord(_ local: LocalAddress) {
         let txt = NearbyReceiver.record(address: local, port: port, mode: .usb).mapValues { Data($0.utf8) }
         service.setTXTRecord(NetService.data(fromTXTRecord: txt))
-        service.publish()
     }
     deinit { service.stop(); source.cancel() }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -582,7 +583,31 @@ final class ReceiverSession {
         self.builder = VideoSampleBuilder(codec: format.codec)
     }
 
+    private var displayObserver: NSObjectProtocol?
+    private var lastProfile = MacProfile.local
+
+    private func refreshDisplayAdvertisement() {
+        let profile = MacProfile.local
+        guard !stopped, advertise, lastProfile != profile else { return }
+        lastProfile = profile
+        for (link, listener) in listeners {
+            if let address = bound[link], let port = listener.port {
+                listener.service = NearbyReceiver.service(address: address, port: port, mode: link)
+            }
+        }
+        if let address = bound[.usb] { usb?.updateRecord(address) }
+    }
+
+    deinit {
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+    }
+
     func start() throws {
+        if advertise {
+            displayObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.refreshDisplayAdvertisement() }
+        }
         if requestedMode == .automatic {
             refreshLinks()
             watcher = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -690,6 +715,7 @@ final class ReceiverSession {
         speakers.stop()
         stopSharedInput(resumeVideo: false)
         watcher?.invalidate()
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver); self.displayObserver = nil }
         usb = nil
         listeners.values.forEach { $0.cancel() }
         listeners.removeAll()
