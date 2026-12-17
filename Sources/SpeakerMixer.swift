@@ -29,6 +29,24 @@ private enum Hardware {
         return value?.takeRetainedValue() as String?
     }
     static var current: AudioObjectID { number(system, kAudioHardwarePropertyDefaultOutputDevice) }
+    static func secondaryVolume(_ id: AudioDeviceID, uid: String) -> Float? {
+        guard id != current, string(id, kAudioDevicePropertyDeviceUID) == uid else { return nil }
+        var key = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
+        var size: UInt32 = 4, value: Float = 0
+        guard AudioObjectGetPropertyData(id, &key, 0, nil, &size, &value) == noErr,
+              size == 4, (0...1).contains(value) else { return nil }
+        return value
+    }
+    static func setSecondaryVolume(_ value: Float, id: AudioDeviceID, uid: String) -> Bool {
+        var key = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
+        var writable = DarwinBoolean(false), level = value
+        guard (0...1).contains(value),
+              AudioObjectIsPropertySettable(id, &key, &writable) == noErr, writable.boolValue,
+              string(id, kAudioDevicePropertyDeviceUID) == uid, id != current else { return false }
+        return AudioObjectSetPropertyData(id, &key, 0, nil, 4, &level) == noErr
+    }
     static func outputs() -> [SpeakerRoute] {
         var key = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(system, &key, 0, nil, &size) == noErr, size > 0 else { return [] }
@@ -97,6 +115,7 @@ final class SpeakerMixer: ObservableObject {
     private var watchdog: Timer?
     private var lastBlock: TimeInterval?
     private var primary: AudioDeviceID = 0
+    private var secondaryLevels = SecondarySpeakerLevels()
     private weak var session: HostSession?
     private var peerID: UUID?
     private var peerName = ""
@@ -193,7 +212,12 @@ final class SpeakerMixer: ObservableObject {
         let old = routes.filter { !$0.remote }
         guard current != primary || old.map(\.device) != rows.map(\.device) || old.map(\.id) != rows.map(\.id) else { return }
         cancelCalibration()
-        if current != primary { releaseTap() }
+        if current != primary {
+            releaseTap()
+            // Both listeners receive the route change, in unspecified order.
+            // Read the new master before touching the previous default device.
+            if #available(macOS 14.2, *) { (monitor as? HostOutputLevel)?.refresh() }
+        }
         primary = current
         if !rows.contains(where: { $0.device == current }) {
             // Never mirror a new headphone or private output into the room.
@@ -309,12 +333,30 @@ final class SpeakerMixer: ObservableObject {
         } else { notice = "" }
     }
 
+    private func releaseLevels(except active: Set<String> = []) {
+        let rows = routes
+        secondaryLevels.release(except: active, current: { uid in
+            guard let id = rows.first(where: { $0.id == uid })?.device else { return nil }
+            return Hardware.secondaryVolume(id, uid: uid)
+        }, restore: { uid, value in
+            guard let id = rows.first(where: { $0.id == uid })?.device else { return }
+            _ = Hardware.setSecondaryVolume(value, id: id, uid: uid)
+        })
+    }
+
     private func updateFeed() {
+        guard primary == Hardware.current else { return }
+        releaseLevels(except: Set(routes.filter { $0.enabled && !$0.remote && $0.device != primary }.map(\.id)))
         feed.update(routes.compactMap { row in
             guard row.enabled, let id = row.device, let output = outputs[id] else { return nil }
-            // macOS applies the hardware master to the default device itself.
-            let scale: Float = id == primary && gain > 0 ? 1 : gain
-            return MixerFeed.Sink(id: row.id, output: output, gain: row.limit * scale, delay: row.delay / 1000)
+            var follows = id == primary
+            if !follows, gain > 0, row.limit > 0, let level = Hardware.secondaryVolume(id, uid: row.id) {
+                follows = secondaryLevels.follow(row.id, current: level, target: gain) {
+                    Hardware.setSecondaryVolume($0, id: id, uid: row.id)
+                }
+            }
+            let level = SpeakerGain.local(trim: row.limit, host: gain, hardwareFollowsHost: follows)
+            return MixerFeed.Sink(id: row.id, output: output, gain: level, delay: row.delay / 1000)
         })
     }
 
@@ -384,6 +426,7 @@ final class SpeakerMixer: ObservableObject {
         feed = MixerFeed()
         outputs.values.forEach { $0.stop() }
         outputs.removeAll()
+        releaseLevels()
         let old = tap
         tap = nil
         if let old { lifecycle.async { withExtendedLifetime(old) {} } }

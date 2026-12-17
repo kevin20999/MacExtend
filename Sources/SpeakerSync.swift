@@ -315,9 +315,48 @@ final class HostOutputLevel {
 }
 
 enum SpeakerGain {
+    // Apply the host level once. Muting still gates PCM, including audio in
+    // flight while a hardware volume change is being applied.
+    static func local(trim: Float, host: Float, hardwareFollowsHost: Bool) -> Float {
+        guard host > 0, trim > 0 else { return 0 }
+        return min(1, trim) * (hardwareFollowsHost ? 1 : min(1, host))
+    }
+
     static func percent(mode: SpeakerMode, trim: Float, host: Float) -> UInt8 {
         let gain = mode == .both ? host * trim : trim
         return UInt8((min(1, max(0, gain)) * 100).rounded())
+    }
+}
+
+// Main queue only. Track the level before the first write per physical device.
+// Never restore over a later manual adjustment, or onto a new default output.
+struct SecondarySpeakerLevels {
+    private struct Adjustment {
+        let original: Float
+        var applied: Float
+    }
+    private var changes = [String: Adjustment]()
+
+    mutating func follow(_ uid: String, current: Float, target: Float,
+                         write: (Float) -> Bool) -> Bool {
+        guard target > 0, target <= 1, (0...1).contains(current) else { return false }
+        if let previous = changes[uid], abs(previous.applied - current) > 0.01 {
+            changes.removeValue(forKey: uid)
+        }
+        if abs(current - target) < 0.001 { return true }
+        if let previous = changes[uid], previous.applied == target { return true }
+        guard write(target) else { return false }
+        changes[uid] = Adjustment(original: changes[uid]?.original ?? current, applied: target)
+        return true
+    }
+
+    mutating func release(except active: Set<String>, current: (String) -> Float?,
+                          restore: (String, Float) -> Void) {
+        for uid in Array(changes.keys) where !active.contains(uid) {
+            guard let change = changes.removeValue(forKey: uid),
+                  let actual = current(uid), abs(actual - change.applied) <= 0.01 else { continue }
+            restore(uid, change.original)
+        }
     }
 }
 

@@ -26,6 +26,43 @@ enum SpeakerDeliveryTests {
         let center = converted([0,0,1,0,0,0,0,0], channels: 8, planar: false)
         precondition(center[0] == center[1] && center[0] > 0.7)
         print("PASS packed and planar stereo unity, surround peak and centre")
+        for host: Float in [0, 0.125, 0.5022, 1] {
+            for trim: Float in [0, 0.22, 1] {
+                precondition(SpeakerGain.local(trim: trim, host: host,
+                    hardwareFollowsHost: true) == (host == 0 ? 0 : trim))
+                precondition(SpeakerGain.local(trim: trim, host: host,
+                    hardwareFollowsHost: false) == trim * host)
+            }
+        }
+        var levels = SecondarySpeakerLevels()
+        var writes = [Float]()
+        func set(_ volume: Float) -> Bool { writes.append(volume); return true }
+        precondition(levels.follow("book", current: 0.375, target: 0.5022, write: set))
+        precondition(levels.follow("book", current: 0.50, target: 0.5022, write: set))
+        precondition(levels.follow("book", current: 0.50, target: 0.625, write: set))
+        precondition(!levels.follow("fixed", current: 0.25, target: 0.5, write: { _ in false }))
+        levels.release(except: ["book"], current: { _ in fatalError() }, restore: { _,_ in fatalError() })
+        levels.release(except: [], current: { _ in 0.625 }, restore: { _,v in writes.append(v) })
+        precondition(writes == [0.5022, 0.625, 0.375])
+        precondition(levels.follow("book", current: 0.375, target: 0.5, write: set))
+        precondition(levels.follow("display", current: 0.25, target: 0.5, write: set))
+        levels.release(except: [], current: { $0 == "book" ? 0.75 : nil },
+                       restore: { _,_ in fatalError("External adjustment or changed primary") })
+        print("PASS local unity, mute, hardware tracking, fallback and conditional restore")
+        // At the same device volume, a 100% limit must not cost another 6 dB
+        // when the host is at half volume. Exercise the real sample buffer.
+        let ring = MXCreateSpeakerBuffer()!
+        defer { free(ring) }
+        for (i, host) in [Float(0.5022), 0, 0.1876].enumerated() {
+            let index = Int64(4096 + i * 2)
+            let level = SpeakerGain.local(trim: 1, host: host, hardwareFollowsHost: true)
+            stereo.withUnsafeBytes { MXEnqueue(ring, $0.baseAddress, 2, index, level) }
+            var left = [Float](repeating: 0, count: 2), right = left
+            MXRender(ring, index, 2, &left, &right)
+            precondition(left == (host > 0 ? [0.25, 0.75] : [0, 0]))
+            precondition(right == (host > 0 ? [-0.5, -1] : [0, 0]))
+        }
+        print("PASS hardware-following output preserves PCM samples, mute and resume")
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 0) == 0)
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 0.5) == 17)
         precondition(SpeakerGain.percent(mode: .both, trim: 0.34, host: 1) == 34)
