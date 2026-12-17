@@ -32,7 +32,38 @@ enum InputLayoutTests {
         precondition(step(0, count: 0) == .left)
     }
 
+    static func checkPointerHandoff() {
+        func route(_ inside: Bool, _ remote: Bool, _ mask: Int, origin: Int? = nil,
+                   ending: Bool = false, active: Bool = true) -> PointerHandoff {
+            PointerHandoff.resolve(active: active, inside: inside, ownsPointer: remote, pressed: mask,
+                                   forwarding: remote, startingButton: origin, finishingDrag: ending)
+        }
+        for button in 0...2 {
+            let mask = 1 << button
+            // Drag from the host, reverse, cross again, then release without moving.
+            precondition(route(false, false, mask) == .host)
+            precondition(route(true, false, mask) == .waitForRelease)
+            precondition(route(false, false, mask) == .host)
+            precondition(route(true, false, mask) == .waitForRelease)
+            precondition(route(true, false, 0) == .receiver)
+            // A genuine down in the receiver must not be mistaken for a drag from the host.
+            precondition(route(true, false, mask, origin: button) == .receiver)
+            precondition(route(false, true, mask) == .waitForRelease)
+            precondition(route(true, true, mask) == .receiver)
+            precondition(route(false, true, 0, ending: true) == .waitForRelease)
+            precondition(route(false, true, 0) == .host)
+            precondition(route(false, true, mask, active: false) == .host)
+        }
+        precondition(route(true, false, 3, origin: 1) == .waitForRelease)
+        precondition(route(false, true, 2) == .waitForRelease)
+        precondition(route(true, false, 0, active: false) == .host)
+        precondition(PointerHandoff.resolve(active: true, inside: false, ownsPointer: true,
+                                            pressed: 1, forwarding: false) == .host)
+        print("PASS drag handoff: both directions, reversal, stationary release, multiple buttons and cancellation")
+    }
+
     static func main() {
+        checkPointerHandoff()
         checkSwipes()
         for x in [0.0, 0.2, 0.5, 1.0] {
             let event = SharedInputEvent(kind: .move, x: x, y: 1 - x, flags: 0x10000200)

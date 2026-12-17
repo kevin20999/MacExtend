@@ -118,6 +118,27 @@ struct SharedPointerMotion {
     }
 }
 
+// A tracking-area enter/exit or a pointer sample can arrive before the
+// corresponding AppKit button event. Only an actual down in this window can
+// start a remote drag. A session/Space change always cancels the gesture.
+enum PointerHandoff: Equatable {
+    case host, receiver, waitForRelease
+
+    static func resolve(active: Bool, inside: Bool, ownsPointer: Bool,
+                        pressed: Int, forwarding: Bool, startingButton: Int? = nil,
+                        finishingDrag: Bool = false) -> PointerHandoff {
+        guard active else { return .host }
+        if inside && !ownsPointer {
+            let startingMask = startingButton.map { 1 << $0 } ?? 0
+            if pressed & ~startingMask != 0 { return .waitForRelease }
+        }
+        if !inside && ownsPointer && forwarding && (pressed != 0 || finishingDrag) {
+            return .waitForRelease
+        }
+        return inside ? .receiver : .host
+    }
+}
+
 // This window receives input only while the user interacts with the extension.
 // No global keyboard event tap or Input Monitoring permission is needed.
 final class SharedInputWindow: NSWindow, NSWindowDelegate {
@@ -131,6 +152,7 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     private var focusObserver: NSObjectProtocol?
     private var inputReady = false
     private var ownsPointer = false
+    private var releaseCheck: Timer?
     private var motion = SharedPointerMotion()
     private var forwardingScroll = false
     private var forwardingButtons = Set<Int>()
@@ -234,14 +256,10 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
             }
             return
         }
-        guard acceptsSharedInput else { return }
+        guard !closed else { return }
+        inputReady = true
         orderFrontRegardless()
-        let pointer = NSEvent.mouseLocation
-        if frame.contains(pointer) {
-            takeKeyboardForReceiver()
-            send(SharedInputEvent(kind: .move, x: (pointer.x - frame.minX) / frame.width,
-                                  y: (frame.maxY - pointer.y) / frame.height))
-        }
+        updatePointerOwnership()
     }
 
     func openControlSpace() {
@@ -378,30 +396,44 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if usesDedicatedSpace {
-            updateSpaceSelection()
-            updatePointerOwnership()
-        } else {
-            takeKeyboardForReceiver()
-        }
+        if usesDedicatedSpace { updateSpaceSelection() }
+        updatePointerOwnership()
     }
 
-    // Check the boundary even if AppKit omitted mouseExited during a drag.
-    // While the Intel desktop owns the pointer, the existing 120 Hz check can
-    // also get a position to the receiver before a coalesced mouseMoved arrives.
-    func updatePointerOwnership(sampleMovement: Bool = false) {
-        guard usesDedicatedSpace else { return }
+    // The app that began a local drag receives its mouseUp, even when the
+    // pointer stops on our screen. Recheck without installing a global tap.
+    private func waitForRelease() {
+        guard releaseCheck == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self, !self.closed else { timer.invalidate(); return }
+            if NSEvent.pressedMouseButtons == 0 { self.updatePointerOwnership() }
+        }
+        releaseCheck = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func updatePointerOwnership(sampleMovement: Bool = false, startingButton: Int? = nil,
+                                finishingDrag: Bool = false) {
         // A fullscreen transition can deliver the Space notification before
         // AppKit updates window membership. Reconcile only a completed return,
         // never a partially visible or reversed swipe.
-        let activeSpace = !closed && spaceSelected && isOnActiveSpace
+        let activeSpace = !closed && (!usesDedicatedSpace || (spaceSelected && isOnActiveSpace))
         if sampleMovement, !closed, spaceSelected, !activeSpace,
            initialDesktopAnchor?.isOnActiveSpace == true {
             updateSpaceSelection()
             return
         }
         let location = NSEvent.mouseLocation
-        let inside = activeSpace && inputReady && frame.contains(location)
+        let handoff = PointerHandoff.resolve(active: activeSpace && inputReady, inside: frame.contains(location),
+            ownsPointer: ownsPointer, pressed: NSEvent.pressedMouseButtons,
+            forwarding: !forwardingButtons.isEmpty, startingButton: startingButton, finishingDrag: finishingDrag)
+        if handoff == .waitForRelease {
+            waitForRelease()
+            return
+        }
+        releaseCheck?.invalidate()
+        releaseCheck = nil
+        let inside = handoff == .receiver
         let changed = inside != ownsPointer
         if changed {
             ownsPointer = inside
@@ -413,7 +445,7 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
                 forwardingScroll = false
                 forwardingButtons.removeAll()
                 send(SharedInputEvent(kind: interactiveSlide ? .suspend : .release))
-                if spaceSelected { returnKeyboardToHost() }
+                if !usesDedicatedSpace || spaceSelected { returnKeyboardToHost() }
             }
         }
         guard inside, changed || (sampleMovement && isKeyWindow),
@@ -445,14 +477,12 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if usesDedicatedSpace {
-            updatePointerOwnership()
-        } else {
-            returnKeyboardToHost()
-        }
+        updatePointerOwnership()
     }
 
     override func resignKey() {
+        forwardingButtons.removeAll()
+        forwardingScroll = false
         if !usesDedicatedSpace || ownsPointer { send(SharedInputEvent(kind: .release)) }
         if !usesDedicatedSpace {
             previousHostApp = nil
@@ -464,6 +494,8 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     override func close() {
         guard !closed else { return }
         closed = true
+        releaseCheck?.invalidate()
+        releaseCheck = nil
         swipeTimer?.invalidate()
         swipeTimer = nil
         if trackingSwipe {
@@ -483,7 +515,7 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
 
     private func returnKeyboardToHost() {
         guard isKeyWindow else { return }
-        if !usesDedicatedSpace { send(SharedInputEvent(kind: .release)) }
+        if !usesDedicatedSpace && closed { send(SharedInputEvent(kind: .release)) }
         if usesDedicatedSpace && !closed {
             // A foreground request for an app whose windows are all on the
             // extension can take the display back there. Restore only a
@@ -536,12 +568,29 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if usesDedicatedSpace {
-            let move = event.type == .mouseMoved && event.window === self
-            updatePointerOwnership(sampleMovement: move)
-            if move && ownsPointer { return }
+        let move = event.type == .mouseMoved && event.window === self
+        let startingButton: Int?
+        let continuing: Bool
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            startingButton = event.window === self && frame.contains(convertPoint(toScreen: event.locationInWindow))
+                ? event.buttonNumber : nil
+            continuing = false
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+             .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            startingButton = nil
+            continuing = event.window === self && forwardingButtons.contains(event.buttonNumber)
+        default:
+            startingButton = nil
+            continuing = false
         }
-        guard acceptsSharedInput else { super.sendEvent(event); return }
+        updatePointerOwnership(sampleMovement: move && usesDedicatedSpace,
+                               startingButton: startingButton, finishingDrag: continuing)
+        if usesDedicatedSpace && move && ownsPointer { return }
+        guard acceptsSharedInput || (continuing && ownsPointer && !closed) else {
+            super.sendEvent(event)
+            return
+        }
         let flags = event.modifierFlags
         if event.type == .keyDown, event.keyCode == 53,
            flags.intersection(.deviceIndependentFlagsMask) == [.control, .option] {
@@ -572,21 +621,19 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
         }
         let button = kind == .down || kind == .up || kind == .drag ? event.buttonNumber : 0
         guard (0...2).contains(button) else { return }
-        if usesDedicatedSpace {
-            switch kind {
-            case .down:
-                motion.reset()
-                forwardingButtons.insert(button)
-            case .drag: guard forwardingButtons.contains(button) else { return }
-            case .up: guard forwardingButtons.remove(button) != nil else { return }
-            case .scroll:
-                if event.phase.contains(.began) { forwardingScroll = true }
-                if !event.momentumPhase.isEmpty || !event.phase.isEmpty {
-                    guard forwardingScroll else { return }
-                }
-                if event.momentumPhase.contains(.ended) || event.phase.contains(.cancelled) { forwardingScroll = false }
-            default: break
+        switch kind {
+        case .down:
+            motion.reset()
+            forwardingButtons.insert(button)
+        case .drag: guard forwardingButtons.contains(button) else { return }
+        case .up: guard forwardingButtons.remove(button) != nil else { return }
+        case .scroll where usesDedicatedSpace:
+            if event.phase.contains(.began) { forwardingScroll = true }
+            if !event.momentumPhase.isEmpty || !event.phase.isEmpty {
+                guard forwardingScroll else { return }
             }
+            if event.momentumPhase.contains(.ended) || event.phase.contains(.cancelled) { forwardingScroll = false }
+        default: break
         }
         let key = kind == .keyDown || kind == .keyUp || kind == .modifiers ? event.keyCode : UInt16(button)
         let clickCount = kind == .down || kind == .up || kind == .drag ? min(event.clickCount, 3) : 0
@@ -600,10 +647,11 @@ final class SharedInputWindow: NSWindow, NSWindowDelegate {
             input.momentumPhase = scroll.getIntegerValueField(.scrollWheelEventMomentumPhase)
         }
         send(input)
+        if kind == .up { updatePointerOwnership() }
     }
 
     private var acceptsSharedInput: Bool {
-        !closed && (!usesDedicatedSpace || (ownsPointer && isOnActiveSpace && frame.contains(NSEvent.mouseLocation)))
+        !closed && ownsPointer && (!usesDedicatedSpace || isOnActiveSpace) && frame.contains(NSEvent.mouseLocation)
     }
 }
 
