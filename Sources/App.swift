@@ -1217,6 +1217,9 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
 
 final class VideoWindow: NSPanel, NSWindowDelegate {
     private let renderer = AVSampleBufferDisplayLayer()
+    private let videoQueue = DispatchQueue(label: "MacExtend.gradient", qos: .userInteractive)
+    private var gradientPass: GradientPass?
+    private var useGradient: Bool?
     private let pointerLayer = CALayer()
     private let videoSize: CGSize
     private let intendedScreen: NSScreen
@@ -1331,6 +1334,8 @@ final class VideoWindow: NSPanel, NSWindowDelegate {
         // preview must never intercept a click intended for the player.
         ignoresMouseEvents = true
         if resetStream {
+            gradientPass = nil
+            useGradient = nil
             // A hidden renderer can stop signalling readiness while the player
             // owns the display. Discard its obsolete work and return each credit.
             pendingRenderer?.stopRequestingMediaData()
@@ -1610,6 +1615,27 @@ final class VideoWindow: NSPanel, NSWindowDelegate {
     }
 
     func display(_ sample: CMSampleBuffer, acknowledge: @escaping () -> Void) {
+        if useGradient == nil {
+            useGradient = GradientPass.accepts(sample)
+            if useGradient == true { gradientPass = GradientPass() }
+        }
+        guard let pass = gradientPass else {
+            enqueueVideo(sample, acknowledge: acknowledge)
+            return
+        }
+        videoQueue.async { [weak self] in
+            let output = autoreleasepool { pass.process(sample) }
+            DispatchQueue.main.async {
+                guard let self, !self.isClosing, self.gradientPass === pass else {
+                    acknowledge()
+                    return
+                }
+                self.enqueueVideo(output, acknowledge: acknowledge)
+            }
+        }
+    }
+
+    private func enqueueVideo(_ sample: CMSampleBuffer, acknowledge: @escaping () -> Void) {
         let target = videoTarget
         if pendingFrames.isEmpty, target.isReadyForMoreMediaData {
             target.enqueue(sample)
