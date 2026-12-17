@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import Network
+import OSLog
 
 private let startMessage = Data([1])
 private let startMessageWithPointer = Data([1, 1])
@@ -408,7 +409,8 @@ final class HostSession {
         let wired = link.isCable
         let limit = isPad ? 2 : version == 1 ? 1 : (wired ? 3 : (link == .wifi ? 2 : 4))
         let source = try HostedDisplay(format: format, maxOutstandingFrames: limit,
-                                       showsCursor: !useSeparatePointer, wired: wired, pad: isPad)
+                                       showsCursor: !useSeparatePointer, wired: wired, pad: isPad,
+                                       preferMain10: link == .thunderbolt && filePeer?.supportsMain10 == true)
         self.source = source
         source.onDisplay = { [weak self] displayID in
             guard let self else { return }
@@ -592,7 +594,8 @@ final class ReceiverSession {
         lastProfile = profile
         for (link, listener) in listeners {
             if let address = bound[link], let port = listener.port {
-                listener.service = NearbyReceiver.service(address: address, port: port, mode: link)
+                listener.service = NearbyReceiver.service(address: address, port: port, mode: link,
+                                                         main10: link == .thunderbolt && Main10Video.canDecode)
             }
         }
         if let address = bound[.usb] { usb?.updateRecord(address) }
@@ -659,7 +662,8 @@ final class ReceiverSession {
             case .ready:
                 guard let port = listener.port else { return }
                 if self.advertise {
-                    listener.service = NearbyReceiver.service(address: local, port: port, mode: link)
+                    listener.service = NearbyReceiver.service(address: local, port: port, mode: link,
+                                                             main10: link == .thunderbolt && Main10Video.canDecode)
                 }
                 if self.peer == nil {
                     self.onCode?(PairingCode(mode: link, address: local.ip, port: port, secret: self.secret))
@@ -867,6 +871,15 @@ final class ReceiverSession {
                 return
             }
             if let sample = try builder.sample(for: plaintext.dropFirst()), let onSample {
+                if !receivedFirstFrame, let description = sample.formatDescription,
+                   let atoms = CMFormatDescriptionGetExtension(description,
+                       extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any],
+                   let config = atoms["hvcC"] as? Data, config.count >= 19 {
+                    // HEVCDecoderConfigurationRecord stores bitDepthLumaMinus8 in byte 17.
+                    let depth = 8 + Int(config[17] & 7)
+                    Logger(subsystem: "local.macextend.MacExtend", category: "Video")
+                        .notice("First HEVC frame: luma bits=\(depth, privacy: .public)")
+                }
                 receivedFirstFrame = true
                 onSample(sample) { [weak self, weak peer] in
                     guard let self, let peer, self.peer === peer else { return }

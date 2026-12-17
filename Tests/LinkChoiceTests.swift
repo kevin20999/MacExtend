@@ -34,6 +34,9 @@ import Network
             precondition((record["speaker-v1"] == "1") == (mode == .thunderbolt))
             precondition(legacy.supportsAudio == (mode == .thunderbolt))
             precondition(!device(mode).supportsAudio)
+            let modern = NearbyReceiver(name: "Mac", address: .loopback, port: 1234,
+                                        mode: mode, wiredID: id, supportsMain10: true)
+            precondition(!legacy.supportsMain10 && modern.supportsMain10 == (mode == .thunderbolt))
         }
         print("PASS Thunderbolt-only audio discovery and older receiver compatibility")
         let wifi = device(.wifi), usb = device(.usb), tb = device(.thunderbolt)

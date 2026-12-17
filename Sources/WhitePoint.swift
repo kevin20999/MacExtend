@@ -42,14 +42,15 @@ final class WhitePointRenderer {
     private let colorSpace: CGColorSpace
     private let pool: CVPixelBufferPool
 
-    init?(size: VideoSize) {
+    init?(size: VideoSize, main10: Bool = false) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
               let output = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        // Keep capture, color correction and the hardware encoder in NV12 on
+        // Keep capture, color correction and the hardware encoder at matching precision on
         // Apple silicon. Intel hosts retain the original BGRA render path.
         #if arch(arm64)
-        let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let pixelFormat = main10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         #else
         let pixelFormat = kCVPixelFormatType_32BGRA
         #endif

@@ -21,7 +21,9 @@ final class DesktopSlideSurface: NSView {
 
     // Positive when the Intel Space enters from the right, negative from the left.
     static func fraction(in image: CVPixelBuffer, previous: CGFloat) -> CGFloat {
-        guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        let pixelFormat = CVPixelBufferGetPixelFormatType(image)
+        let ten = pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        guard ten || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
               CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return previous }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard let bytes = CVPixelBufferGetBaseAddressOfPlane(image, 0)?.assumingMemoryBound(to: UInt8.self) else {
@@ -35,7 +37,9 @@ final class DesktopSlideSurface: NSView {
         func matches(_ x: Int) -> Bool {
             for (row, level) in levels.enumerated() {
                 let y = height * (2 * row + 1) / (levels.count * 2)
-                let luma = Int(bytes[y * stride + x])
+                // x420 holds the 10-bit value in the high bits of each 16-bit word.
+                let luma = ten ? Int(UnsafeRawPointer(bytes).load(fromByteOffset: y * stride + x * 2, as: UInt16.self) >> 8)
+                               : Int(bytes[y * stride + x])
                 if abs(luma - Int(16 + 219 * level)) > 17 { return false }
             }
             return true

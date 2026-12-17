@@ -108,15 +108,38 @@ struct StreamFormat {
 }
 
 #if os(macOS)
+enum Main10Video {
+    // VPS/SPS/PPS from our 2880x1800 synthetic Main10 ramp, with the same
+    // length prefixes as a video packet. No frame payload or screen data.
+    static let canDecode: Bool = {
+        guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
+              let headers = Data(base64Encoded: "AwAYQAEMAf//AiAAAAMAsAAAAwAAAwCcFwJAACVCAQECIAAAAwCwAAADAAADAJygAWggBxHytiBe5FkUv/Ln8T+iAAdEAcBy9FNk") else { return false }
+        let probe = VideoSampleBuilder(codec: .hevc)
+        guard let description = try? probe.readHeader(headers).format else { return false }
+        let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String: true]
+        let attrs = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange]
+        var decoder: VTDecompressionSession?
+        guard VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
+              decoderSpecification: spec as CFDictionary, imageBufferAttributes: attrs as CFDictionary,
+              outputCallback: nil, decompressionSessionOut: &decoder) == noErr, let decoder else { return false }
+        VTDecompressionSessionInvalidate(decoder)
+        return true
+    }()
+}
+
 final class VideoEncoder {
     static let frameTag: UInt8 = 2
     private var session: VTCompressionSession?
+    let main10: Bool
     private let codec: VideoCodec
 
-    init(format: StreamFormat, wired: Bool = false, fps: Int32 = VideoSize.fps) throws {
+    init(format: StreamFormat, wired: Bool = false, fps: Int32 = VideoSize.fps, main10: Bool = false) throws {
         let size = format.size
+        self.main10 = main10 && wired && format.codec == .hevc
         self.codec = format.codec
-        let specification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
+        let key = self.main10 ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                              : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
+        let specification = [key as String: true]
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault, width: Int32(size.width), height: Int32(size.height),
             codecType: codec.type, encoderSpecification: specification as CFDictionary,
@@ -132,7 +155,7 @@ final class VideoEncoder {
         let settings: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
-            kVTCompressionPropertyKey_ProfileLevel as String: codec.profile,
+            kVTCompressionPropertyKey_ProfileLevel as String: self.main10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : codec.profile,
             kVTCompressionPropertyKey_ExpectedFrameRate as String: fps,
             kVTCompressionPropertyKey_AverageBitRate as String: bitrate,
             kVTCompressionPropertyKey_MaxKeyFrameInterval as String: fps * keyFrameSeconds,
@@ -247,7 +270,7 @@ final class VideoSampleBuilder {
         self.codec = codec
     }
 
-    func sample(for data: Data) throws -> CMSampleBuffer? {
+    fileprivate func readHeader(_ data: Data) throws -> (format: CMVideoFormatDescription?, cursor: Int) {
         guard let count = data.first, count <= 8 else {
             throw ConnectionProblem("视频帧头无效。")
         }
@@ -275,8 +298,12 @@ final class VideoSampleBuilder {
             }
             format = updatedFormat
         }
-        guard let format else { return nil }
+        return (format, cursor)
+    }
 
+    func sample(for data: Data) throws -> CMSampleBuffer? {
+        let (description, cursor) = try readHeader(data)
+        guard let format = description else { return nil }
         var size = data.endIndex - cursor
         guard size > 0 else { throw ConnectionProblem("视频帧为空。") }
         let block = try Self.makeBlock(data, offset: cursor - data.startIndex)

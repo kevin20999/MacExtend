@@ -73,13 +73,16 @@ struct NearbyReceiver: Equatable {
     let supportsCompactMove: Bool
     let supportsScreenControl: Bool
     let supportsDiskSync: Bool
+    let supportsMain10: Bool
     let supportsBrightness: Bool
     let supportsAudio: Bool
     let supportsResumeFrame: Bool
 
-    static func service(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> NWListener.Service {
+    static func service(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode, main10: Bool = false) -> NWListener.Service {
         let label = (Host.current().localizedName ?? "Mac") + (mode == .thunderbolt ? " TB" : "")
-        return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(record(address: address, port: port, mode: mode)))
+        var fields = record(address: address, port: port, mode: mode)
+        if mode == .thunderbolt && main10 { fields["hevc-main10"] = "1" }
+        return NWListener.Service(name: label, type: serviceType, txtRecord: NWTXTRecord(fields))
     }
 
     static func record(address: LocalAddress, port: NWEndpoint.Port, mode: LinkMode) -> [String: String] {
@@ -103,7 +106,8 @@ struct NearbyReceiver: Equatable {
     init(name: String, address: IPv4Address, port: NWEndpoint.Port, mode: LinkMode,
          profile: MacProfile = .unknown, wiredID: UUID? = nil, supportsSharedInput: Bool = false,
          supportsPersistentVideo: Bool = false, supportsDesktopSlide: Bool = false,
-         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false, supportsDiskSync: Bool = false, supportsScreenControl: Bool = false) {
+         supportsCompactMove: Bool = false, supportsResumeFrame: Bool = false, supportsAudio: Bool = false, supportsBrightness: Bool = false, supportsDiskSync: Bool = false, supportsScreenControl: Bool = false,
+         supportsMain10: Bool = false) {
         self.profile = profile
         self.name = name
         self.address = address
@@ -115,6 +119,7 @@ struct NearbyReceiver: Equatable {
         self.supportsPersistentVideo = self.supportsSharedInput && supportsPersistentVideo
         self.supportsScreenControl = self.wiredID != nil && supportsScreenControl
         self.supportsDiskSync = self.wiredID != nil && supportsDiskSync
+        self.supportsMain10 = mode == .thunderbolt && supportsMain10
         self.supportsBrightness = self.wiredID != nil && supportsBrightness
         self.supportsAudio = mode.allowsSpeakerSync && self.wiredID != nil && supportsAudio
         self.supportsResumeFrame = self.supportsPersistentVideo && supportsResumeFrame
@@ -145,7 +150,8 @@ struct NearbyReceiver: Equatable {
                   supportsAudio: record.getEntry(for: "speaker-v1") == .string("1"),
                   supportsBrightness: record.getEntry(for: "backlight-v1") == .string("1"),
                   supportsDiskSync: record.getEntry(for: "disk-sync-v1") == .string("1"),
-                  supportsScreenControl: record.getEntry(for: "screen-v1") == .string("1"))
+                  supportsScreenControl: record.getEntry(for: "screen-v1") == .string("1"),
+                  supportsMain10: record.getEntry(for: "hevc-main10") == .string("1"))
     }
 }
 #endif

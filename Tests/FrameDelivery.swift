@@ -32,6 +32,7 @@ enum FrameDelivery {
         precondition(HostedDisplay.rotatedInkOrigin(previous: old, screens: [main,
             CGRect(x: 0, y: 982, width: 500, height: 500)]) == nil)
         try checkColors()
+        try checkTenBit()
         try checkInk(landscape: false)
         try checkInk(landscape: true)
         let codecs: [VideoCodec] = VideoCodec.preferredForReceiving == .hevc ? [.hevc, .h264] : [.h264]
@@ -43,6 +44,42 @@ enum FrameDelivery {
                 try check(codec, limit: limit)
             }
         }
+    }
+
+    private static func checkTenBit() throws {
+        let size = VideoSize(width: 640, height: 400)!
+        let format = StreamFormat(size: size, codec: .hevc)
+        for right in [false, true] {
+            var pixel: CVPixelBuffer?
+            precondition(CVPixelBufferCreate(nil, size.width, size.height,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nil, &pixel) == 0)
+            let b = pixel!
+            CVPixelBufferLockBaseAddress(b, [])
+            for y in 0..<size.height {
+                let offset = y * CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+                let row = (CVPixelBufferGetBaseAddressOfPlane(b, 0)! + offset).assumingMemoryBound(to: UInt16.self)
+                let marker: UInt16 = [42, 90, 42, 90, 90, 42, 90, 42][y * 8 / size.height]
+                for x in 0..<size.width { row[x] = ((x >= 320) == right ? marker : 180) << 8 }
+            }
+            CVPixelBufferUnlockBaseAddress(b, [])
+            let slide = DesktopSlideSurface.fraction(in: b, previous: 0)
+            precondition(abs(slide - (right ? 0.5 : -0.5)) < 0.01)
+        }
+        print("PASS x420 swipe progress, both directions")
+        guard VideoCodec.preferredForReceiving == .hevc else { return }
+        let fallback = try HostedDisplay(format: format, maxOutstandingFrames: 2, showsCursor: true,
+                                         wired: false, preferMain10: true)
+        precondition(!fallback.usesMain10)
+        fallback.stop()
+        #if arch(arm64)
+        if #available(macOS 15, *), Main10Video.canDecode {
+            let display = try HostedDisplay(format: format, maxOutstandingFrames: 3, showsCursor: false,
+                                            wired: true, preferMain10: true)
+            defer { display.stop() }
+            precondition(display.usesMain10)
+            print("PASS Main10 capability and host selection")
+        }
+        #endif
     }
 
     private static func checkColors() throws {

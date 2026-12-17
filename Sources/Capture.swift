@@ -26,7 +26,8 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     private let format: StreamFormat
     private let maxOutstandingFrames: Int
     private let showsCursor: Bool
-    private let encoder: VideoEncoder?
+    private var encoder: VideoEncoder?
+    var usesMain10: Bool { encoder?.main10 == true }
     private let inkContext: CIContext?
     private var inkQuality = InkQuality()
     private var inkStill = false
@@ -75,14 +76,24 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
     var onFrame: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool, wired: Bool, ink: Bool = false, pad: Bool = false) throws {
+    init(format: StreamFormat, maxOutstandingFrames: Int, showsCursor: Bool, wired: Bool, ink: Bool = false, pad: Bool = false,
+         preferMain10: Bool = false) throws {
         self.pad = pad
         self.format = format
         self.maxOutstandingFrames = maxOutstandingFrames
         self.showsCursor = showsCursor
         self.refinesStillFrames = !ink && wired && format.codec == .hevc && maxOutstandingFrames > 1
         self.inkContext = ink ? CIContext(options: [.cacheIntermediates: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!]) : nil
-        self.encoder = ink ? nil : try VideoEncoder(format: format, wired: wired, fps: pad ? 30 : VideoSize.fps)
+        if !ink {
+            #if arch(arm64)
+            if #available(macOS 15, *), preferMain10, wired, !pad, format.codec == .hevc {
+                encoder = try? VideoEncoder(format: format, wired: true, main10: true)
+            }
+            #endif
+            if encoder == nil {
+                encoder = try VideoEncoder(format: format, wired: wired, fps: pad ? 30 : VideoSize.fps)
+            }
+        }
     }
 
     func start() throws {
@@ -343,26 +354,38 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         // The virtual mode already paces display updates at 60 Hz. A shorter
         // capture interval avoids dropping a refresh that arrives just early.
         settings.minimumFrameInterval = CMTime(value: 1, timescale: pad ? 30 : inkContext == nil ? VideoSize.fps * 2 : inkQuality.fps)
-        settings.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        settings.pixelFormat = usesMain10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         if inkContext != nil {
             settings.scalesToFit = true
             inkStreamSettings = settings
         }
         settings.queueDepth = 4
         settings.showsCursor = showsCursor
+        // If ScreenCaptureKit rejects x420, retry on the same virtual display.
+        func captureFailed(_ error: Error) {
+            if usesMain10, captureCounts.captured == 0,
+               let fallback = try? VideoEncoder(format: format, wired: true) {
+                self.stream = nil
+                encoder = fallback
+                startCapture(display: display)
+            } else {
+                onError?("无法开启画面捕获（\(error.localizedDescription)）。")
+            }
+        }
         let stream = SCStream(filter: filter, configuration: settings, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
         } catch {
-            onError?("无法准备画面输出（\(error.localizedDescription)）。")
+            captureFailed(error)
             return
         }
         self.stream = stream
         stream.startCapture { [weak self] error in
             DispatchQueue.main.async {
-                guard let self, !self.stopped else { return }
+                guard let self, !self.stopped, self.stream === stream else { return }
                 if let error {
-                    self.onError?("无法开启画面捕获（\(error.localizedDescription)）。")
+                    captureFailed(error)
                 } else if self.format.highDPI && !self.isRequestedRetinaMode(CGDisplayCopyDisplayMode(self.displayID)) {
                     self.onError?("扩展桌面恢复了低分辨率模式。")
                 } else {
@@ -375,14 +398,14 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.stopped else { return }
+            guard let self, !self.stopped, self.stream === stream else { return }
             self.onError?("画面捕获已停止（\(error.localizedDescription)）。")
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of outputType: SCStreamOutputType) {
-        guard !stopped, outputType == .screen,
+        guard !stopped, self.stream === stream, outputType == .screen,
               let image = sampleBuffer.imageBuffer, sampleBuffer.presentationTimeStamp.isValid else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
@@ -431,7 +454,7 @@ final class HostedDisplay: NSObject, DisplaySource, SCStreamOutput, SCStreamDele
         let gains = WhitePointGains(chromaticity: point)
         if gains != whitePointGains {
             if gains != .neutral, whitePointRenderer == nil {
-                whitePointRenderer = WhitePointRenderer(size: format.size)
+                whitePointRenderer = WhitePointRenderer(size: format.size, main10: usesMain10)
                 guard whitePointRenderer != nil else { return }
             }
             whitePointGains = gains
